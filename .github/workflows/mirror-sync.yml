@@ -1,0 +1,46 @@
+# Keeps this unofficial mirror up to date with https://gitlab.com/libeigen/eigen
+#
+# Every upstream branch and tag is copied unchanged. `main` is upstream `master`
+# plus this file, because GitHub only runs schedules from the default branch.
+name: Sync from GitLab
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Copy branches and tags, then update main
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git init -q mirror
+          cd mirror
+          git config http.postBuffer 524288000
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add github "https://github.com/${GITHUB_REPOSITORY}.git"
+
+          git fetch -q --no-tags github '+refs/heads/*:refs/remotes/github/*'
+          git fetch -q --no-tags https://gitlab.com/libeigen/eigen.git \
+            '+refs/heads/*:refs/upstream/*' '+refs/tags/*:refs/tags/*'
+
+          # Never let an upstream branch called "main" overwrite ours.
+          git update-ref -d refs/upstream/main
+          git push --force github '+refs/upstream/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+
+          git checkout -q -b main refs/remotes/github/main
+          git merge --no-edit -m "Merge upstream Eigen master" refs/upstream/master
+          git push github main
