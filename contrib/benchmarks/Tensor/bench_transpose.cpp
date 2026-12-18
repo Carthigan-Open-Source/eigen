@@ -321,16 +321,40 @@ BENCHMARK_TEMPLATE(BM_Transpose4D_NHWC_to_NCHW, uint16_t, RowMajor)->Args({4, 32
 // contiguous 4-element runs rather than deinterleaving channels like RowMajor.
 BENCHMARK_TEMPLATE(BM_Transpose4D_NHWC_to_NCHW, uint16_t, ColMajor)->Args({4, 32, 256});
 
-BENCHMARK_TEMPLATE(BM_Transpose4D_NCHW_to_NHWC, uint8_t, RowMajor)->Args({8, 3, 256})->Args({4, 4, 256});
+BENCHMARK_TEMPLATE(BM_Transpose4D_NCHW_to_NHWC, uint8_t, RowMajor)
+    ->Args({1, 3, 64})
+    ->Args({8, 3, 250})
+    ->Args({8, 3, 256})
+    ->Args({4, 4, 256});
 
-BENCHMARK_TEMPLATE(BM_Transpose4D_NHWC_to_NCHW, uint8_t, RowMajor)->Args({8, 3, 256})->Args({4, 4, 256});
+BENCHMARK_TEMPLATE(BM_Transpose4D_NHWC_to_NCHW, uint8_t, RowMajor)
+    ->Args({1, 3, 64})
+    ->Args({8, 3, 250})
+    ->Args({8, 3, 256})
+    ->Args({4, 4, 256});
 
 BENCHMARK_TEMPLATE(BM_Transpose3D_021, float, RowMajor)->Args({256, 128, 64});
 
-BENCHMARK_TEMPLATE(BM_Transpose2D, uint16_t, RowMajor)->Args({2048, 2048});
-BENCHMARK_TEMPLATE(BM_Transpose2D, uint8_t, RowMajor)->Args({2048, 2048});
-BENCHMARK_TEMPLATE(BM_Transpose2D, float, RowMajor)->Args({4, 4})->Args({1024, 1024})->Args({1023, 1025});
-BENCHMARK_TEMPLATE(BM_Transpose2D, double, RowMajor)->Args({1024, 1024});
+// Cache-resident sizes keep the combined source and destination working set in
+// L1 (8-16 KiB) and L2 (128-256 KiB), matching the 2x side-length scaling used
+// for the large cases between 1-/2-byte and 4-/8-byte scalars.
+BENCHMARK_TEMPLATE(BM_Transpose2D, uint16_t, RowMajor)
+    ->Args({64, 64})
+    ->Args({256, 256})
+    ->Args({2048, 2048})
+    ->Args({2047, 2049});
+BENCHMARK_TEMPLATE(BM_Transpose2D, uint8_t, RowMajor)
+    ->Args({64, 64})
+    ->Args({256, 256})
+    ->Args({2048, 2048})
+    ->Args({2047, 2049});
+BENCHMARK_TEMPLATE(BM_Transpose2D, float, RowMajor)
+    ->Args({4, 4})
+    ->Args({32, 32})
+    ->Args({128, 128})
+    ->Args({1024, 1024})
+    ->Args({1023, 1025});
+BENCHMARK_TEMPLATE(BM_Transpose2D, double, RowMajor)->Args({32, 32})->Args({128, 128})->Args({1024, 1024});
 
 BENCHMARK_TEMPLATE(BM_Transpose4D_NCHW_to_NHWC_ThreadPool, uint16_t, RowMajor)
     ->Args({4, 32, 256, 1})
