@@ -239,13 +239,13 @@ void jacobisvd_subnormal_diagonal(const Matrix<RealScalar, Dynamic, 1>& diagonal
   using MatrixType = Matrix<RealScalar, Dynamic, Dynamic>;
   const Index n = diagonal.size();
   const MatrixType m = diagonal.asDiagonal();
-  std::vector<Bits> magnitudes;
-  std::vector<Index> order;
+  Array<Bits, Dynamic, 1> magnitudes(n);
+  Array<Index, Dynamic, 1> order(n);
   Index nonzero = 0;
   for (Index i = 0; i < n; ++i) {
-    magnitudes.push_back(Binary::magnitude(diagonal(i)));
-    order.push_back(i);
-    if (magnitudes.back() != 0) ++nonzero;
+    magnitudes[i] = Binary::magnitude(diagonal(i));
+    order[i] = i;
+    if (magnitudes[i] != 0) ++nonzero;
   }
   std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) { return magnitudes[a] > magnitudes[b]; });
   for (Index j = 1; j < nonzero; ++j) VERIFY(magnitudes[order[j - 1]] != magnitudes[order[j]]);
@@ -647,6 +647,25 @@ EIGEN_DECLARE_TEST(jacobisvd) {
   CALL_SUBTEST_55(svd_preallocate<void>());
   CALL_SUBTEST_55((svd_allocation_failure<MatrixXf, ComputeThinU | ComputeThinV>(4, 3, 6, 5)));
 
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXd, ColPivHouseholderQRPreconditioner | ComputeThinU | ComputeThinV>(12, 5)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXd, ColPivHouseholderQRPreconditioner | ComputeFullU | ComputeFullV>(5, 12)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXf, HouseholderQRPreconditioner | ComputeThinU | ComputeThinV>(12, 5)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXf, HouseholderQRPreconditioner | ComputeFullU | ComputeFullV>(5, 12)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXcd, FullPivHouseholderQRPreconditioner | ComputeFullU | ComputeFullV>(12, 5)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXcd, FullPivHouseholderQRPreconditioner | ComputeFullU | ComputeFullV>(5, 12)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXd, ColPivHouseholderQRPreconditioner | ComputeThinU | ComputeThinV>(5, 12)));
+  CALL_SUBTEST_55(
+      (svd_moved_from_recompute<MatrixXd, HouseholderQRPreconditioner | ComputeThinU | ComputeThinV>(5, 12)));
+  CALL_SUBTEST_55((svd_moved_from_recompute<MatrixXd, NoQRPreconditioner | ComputeFullU | ComputeFullV>(6, 6)));
+  CALL_SUBTEST_55((svd_moved_from_recompute<MatrixXd, ComputeThinU | ComputeThinV>(7, 7)));
+  CALL_SUBTEST_55((svd_moved_from_recompute<Matrix3d, ComputeFullU | ComputeFullV>(3, 3)));
   CALL_SUBTEST_55((jacobisvd_failed_reallocation<MatrixXd, ColPivHouseholderQRPreconditioner>()));
   CALL_SUBTEST_55((jacobisvd_failed_reallocation<MatrixXf, HouseholderQRPreconditioner>()));
   CALL_SUBTEST_55((jacobisvd_failed_reallocation<MatrixXcd, FullPivHouseholderQRPreconditioner>()));
