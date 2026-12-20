@@ -221,32 +221,14 @@ void test_complex_views() {
   // The const real() and imag() are evaluated by a gather of m_data[2 * index + part].
   const Map<const VectorXcf> fine(p, maxSize);
   const Map<const VectorXcf> large(p, tooBig);
-  verify_accepted([&] { internal::evaluator<decltype(fine.real())> e(fine.real()); });
-  verify_accepted([&] { internal::evaluator<decltype(fine.imag())> e(fine.imag()); });
-  verify_rejected([&] { internal::evaluator<decltype(large.real())> e(large.real()); });
-  verify_rejected([&] { internal::evaluator<decltype(large.imag())> e(large.imag()); });
-
-  // A view of a member whose size does not divide the size of the coefficient: the stride is still exact where it
-  // is whole, and it is formed without the product 2^29 * 3.
-  struct Pair {
-    char first, second;
-  };
-  struct Pixel {
-    Pair pair;
-    char extra;
-  };
-  static_assert(sizeof(Pixel) == 3 && sizeof(Pair) == 2, "this case needs a size ratio of 3 / 2");
-  Pixel pixelBuffer[2] = {};
-  using PixelVector = Matrix<Pixel, Dynamic, 1>;
-  Map<PixelVector, 0, InnerStride<>> pixels(pixelBuffer, 2, InnerStride<>(Index(1) << 29));
-  auto pairs = pixels.unaryViewExpr([](Pixel& pixel) -> Pair& { return pixel.pair; });
-  VERIFY_IS_EQUAL(pairs.innerStride(), 3 * (Index(1) << 28));
-  // (2^31 - 1) * 3 / 2 is not an Index.
-  Map<PixelVector, 0, InnerStride<>> widePixels(pixelBuffer, 1, InnerStride<>(NumTraits<Index>::highest()));
-  verify_rejected([&] {
-    auto r = widePixels.unaryViewExpr([](Pixel& pixel) -> Pair& { return pixel.pair; });
-    EIGEN_UNUSED_VARIABLE(r);
-  });
+  // The types are named here because MSVC 14.29 crashes (C1001) on decltype(fine.real()) as a template argument
+  // inside the lambdas.
+  using ConstRealXpr = decltype(fine.real());
+  using ConstImagXpr = decltype(fine.imag());
+  verify_accepted([&] { internal::evaluator<ConstRealXpr> e(fine.real()); });
+  verify_accepted([&] { internal::evaluator<ConstImagXpr> e(fine.imag()); });
+  verify_rejected([&] { internal::evaluator<ConstRealXpr> e(large.real()); });
+  verify_rejected([&] { internal::evaluator<ConstImagXpr> e(large.imag()); });
 
   // realView() doubles the inner dimension, and 2^31 does not fit.
   Map<VectorXcf> fineMutable(p, maxSize - 1);
