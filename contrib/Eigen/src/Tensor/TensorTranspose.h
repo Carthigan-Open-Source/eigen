@@ -495,6 +495,7 @@ void transpose_2d_blocked_scalar(const Scalar* EIGEN_RESTRICT src, Index src_row
     // L1d without set-associativity conflicts) so sub-tile column peels and tails
     // (e.g. 5..7-element double strips) write longer contiguous destination runs.
     const size_t src_row_bytes = static_cast<size_t>(src_row_stride) * sizeof(Scalar);
+    const size_t dst_row_bytes = static_cast<size_t>(dst_row_stride) * sizeof(Scalar);
     const Index r_strip = (src_row_bytes <= 64)
                               ? numext::maxi<Index>(kTailStrip, Index(128))
                               : ((src_row_bytes <= 512) ? numext::maxi<Index>(kTailStrip, Index(64)) : kTailStrip);
@@ -525,7 +526,7 @@ void transpose_2d_blocked_scalar(const Scalar* EIGEN_RESTRICT src, Index src_row
     }
     Index r_lead = 0;
     if (static_cast<size_t>(dst_cols) * sizeof(Scalar) >= kPeelMinBytes && src_cols >= kTile &&
-        (static_cast<size_t>(dst_row_stride) * sizeof(Scalar)) % kAlignBytes == 0) {
+        (dst_row_bytes % kAlignBytes) == 0) {
       const Index lead = first_aligned<kAlignBytes>(dst, kAlignElems);
       if (lead < kAlignElems) r_lead = lead;
     }
@@ -540,27 +541,45 @@ void transpose_2d_blocked_scalar(const Scalar* EIGEN_RESTRICT src, Index src_row
       c_full = (src_cols / kTile) * kTile;
     }
 
-    // Stream kTile contiguous destination rows per column strip; once source rows are at
-    // least one 4 KiB page apart, group tiles into 64x64 macro-blocks so each active
-    // source page and any partial/straddling cache line is reused before advancing rows.
+    // Default to column-outer order to stream kTile contiguous destination rows
+    // per column strip. When source rows are at least one 4 KiB page apart, switch
+    // to row-outer order if the source stride dominates or c_full fits in one
+    // 64-byte cache line so partial source lines are not evicted before reuse, and
+    // group tiles into 64x64 macro-blocks whenever both axes exceed one strip.
     if (r_full > 0 && c_full > 0) {
       constexpr Index kBlock = (kTile < 64) ? Index((64 / kTile) * kTile) : Index(kTile);
-      const bool block_2d = (r_full > kBlock) && (c_full > kTile) && (src_row_bytes >= 4096);
-      const Index step_r = block_2d ? kBlock : r_full;
-      const Index step_c = block_2d ? kBlock : c_full;
-      for (Index cb = 0; cb < c_full;) {
-        const Index c_end = (c_full - cb > step_c) ? (cb + step_c) : c_full;
-        for (Index rb = 0; rb < r_full;) {
-          const Index r_end = (r_full - rb > step_r) ? (rb + step_r) : r_full;
-          for (Index c0 = cb; c0 < c_end; c0 += kTile) {
-            for (Index r0 = rb; r0 < r_end; r0 += kTile) {
-              Tile::run_tile(src + r0 * src_row_stride + c0, src_row_stride, dst + c0 * dst_row_stride + r0,
-                             dst_row_stride);
+      const bool r_outer = (src_row_bytes >= 4096) &&
+                           (src_row_bytes > dst_row_bytes || static_cast<size_t>(c_full) * sizeof(Scalar) <= 64);
+      const Index outer_len = r_outer ? r_full : c_full;
+      const Index inner_len = r_outer ? c_full : r_full;
+      const bool block_2d = (src_row_bytes >= 4096) && (outer_len > kTile) && (inner_len > kBlock);
+      const Index step_outer = block_2d ? kBlock : outer_len;
+      const Index step_inner = block_2d ? kBlock : inner_len;
+      auto run_tiled = [&](auto run_tile_at) {
+        for (Index ob = 0; ob < outer_len;) {
+          const Index o_end = (outer_len - ob > step_outer) ? (ob + step_outer) : outer_len;
+          for (Index ib = 0; ib < inner_len;) {
+            const Index i_end = (inner_len - ib > step_inner) ? (ib + step_inner) : inner_len;
+            for (Index o0 = ob; o0 < o_end; o0 += kTile) {
+              for (Index i0 = ib; i0 < i_end; i0 += kTile) {
+                run_tile_at(o0, i0);
+              }
             }
+            ib = i_end;
           }
-          rb = r_end;
+          ob = o_end;
         }
-        cb = c_end;
+      };
+      if (r_outer) {
+        run_tiled([&](Index r0, Index c0) {
+          Tile::run_tile(src + r0 * src_row_stride + c0, src_row_stride, dst + c0 * dst_row_stride + r0,
+                         dst_row_stride);
+        });
+      } else {
+        run_tiled([&](Index c0, Index r0) {
+          Tile::run_tile(src + r0 * src_row_stride + c0, src_row_stride, dst + c0 * dst_row_stride + r0,
+                         dst_row_stride);
+        });
       }
     }
     if (r_full < dst_cols) run_partial_c(r_full, dst_cols, Index(0), c_full);
@@ -786,6 +805,54 @@ void execute_transpose_2d_range(const TensorTransposePlan<NumDims, Index>& plan,
       }
     });
     return;
+  }
+
+  // When page-strided source rows pack multiple innermost middle-axis slices into
+  // one 64-byte line, tile both axes into 256-byte strips (peeling dst to 64-byte
+  // alignment when strides preserve it) to reuse source lines without 4 KiB TLB
+  // scatter or split cache-line writes on 16- or 32-byte-aligned tensors.
+  constexpr size_t kLineBytes = 64;
+  constexpr size_t kStripBytes = 256;
+  constexpr Index kLineElems = static_cast<Index>(kLineBytes / sizeof(Scalar));
+  constexpr Index kLineDiv = (kLineElems > 0) ? kLineElems : Index(1);
+  const Index r_strip = numext::maxi<Index>(kTile, (static_cast<Index>(kStripBytes / sizeof(Scalar)) / kTile) * kTile);
+  if (plan.num_below_b > 0 && (b_end - b_begin) > 1 && r_count > r_strip &&
+      static_cast<size_t>(src_rs) * sizeof(Scalar) >= 4096) {
+    const size_t b_stride_bytes =
+        static_cast<size_t>(plan.below_b[static_cast<size_t>(plan.num_below_b - 1)].in_stride) * sizeof(Scalar);
+    if (b_stride_bytes < kLineBytes) {
+      const Index b_strip = static_cast<Index>(numext::div_ceil<size_t>(kStripBytes, b_stride_bytes));
+      bool can_peel = (kLineElems > 1) && (kLineBytes % sizeof(Scalar)) == 0 && (r_strip % kLineDiv) == 0 &&
+                      (static_cast<size_t>(dst_rs) * sizeof(Scalar)) % kLineBytes == 0;
+      for (int i = 0; can_peel && i < plan.num_below_b; ++i) {
+        can_peel =
+            (static_cast<size_t>(plan.below_b[static_cast<size_t>(i)].out_stride) * sizeof(Scalar)) % kLineBytes == 0;
+      }
+      for_each_outer_offset(plan.above_b, plan.num_above_b, a_begin, a_end, [&](Index src_a, Index dst_a) {
+        const Scalar* sa = s_base + src_a;
+        Scalar* da = d_base + dst_a;
+        Index lead = 0;
+        if (can_peel) {
+          const Index aligned = first_aligned<static_cast<int>(kLineBytes)>(da, kLineElems);
+          if (aligned > 0 && aligned < kLineElems) lead = aligned;
+        }
+        for (Index b0 = b_begin; b0 < b_end;) {
+          const Index b1 = (b_end - b0 > b_strip) ? (b0 + b_strip) : b_end;
+          for (Index r0 = 0; r0 < r_count;) {
+            const Index step = (r0 == 0 && lead > 0) ? lead : r_strip;
+            const Index r_len = (r_count - r0 > step) ? step : (r_count - r0);
+            const Scalar* sr = sa + r0 * src_rs;
+            Scalar* dr = da + r0;
+            for_each_outer_offset(plan.below_b, plan.num_below_b, b0, b1, [&](Index src_b, Index dst_b) {
+              Transpose2DKernel<Scalar, Index>::run(sr + src_b, src_rs, dr + dst_b, dst_rs, r_len, c_count);
+            });
+            r0 += r_len;
+          }
+          b0 = b1;
+        }
+      });
+      return;
+    }
   }
 
   dispatch_over_slabs(plan, s_base, d_base, a_begin, a_end, b_begin, b_end, [&](const Scalar* s, Scalar* d) {

@@ -1527,6 +1527,10 @@ void test_multithread_shuffle_fast_path() {
   check_mt_shuffle<float, 3, DataLayout, Async>(pool, DSizes<Index, 3>(256, 256, 8), array<int, 3>{2, 1, 0});
   check_mt_shuffle<float, 4, DataLayout, Async>(pool, DSizes<Index, 4>(4, 128, 256, 4), array<int, 4>{0, 3, 2, 1});
   check_mt_shuffle<float, 4, DataLayout, Async>(pool, DSizes<Index, 4>(3, 256, 128, 4), array<int, 4>{3, 2, 1, 0});
+  // Outer-slab partition keeps full 80-row slabs per task so each layout enters the
+  // page-strided middle-axis strip path on the 8-thread pool.
+  check_mt_shuffle<float, 4, DataLayout, Async>(pool, DSizes<Index, 4>(8, 80, 129, 8), array<int, 4>{0, 3, 2, 1});
+  check_mt_shuffle<float, 4, DataLayout, Async>(pool, DSizes<Index, 4>(8, 129, 80, 8), array<int, 4>{2, 1, 0, 3});
   check_mt_shuffle<float, 3, DataLayout, Async>(pool, DSizes<Index, 3>(8, 10, 4096), array<int, 3>{1, 0, 2});
   check_mt_shuffle<float, 3, DataLayout, Async>(pool, DSizes<Index, 3>(2, 3, 65536), array<int, 3>{1, 0, 2});
   // Non-trivially copyable scalars both below and above the parallel threshold, plus contiguous copy.
@@ -1563,6 +1567,7 @@ void test_multithread_shuffle_partitioning() {
   expect_parallel(DSizes<Index, 3>(2, 3, 65536), array<int, 3>{1, 0, 2});
   expect_parallel(DSizes<Index, 4>(4, 128, 256, 4), array<int, 4>{0, 3, 2, 1});
   expect_parallel(DSizes<Index, 4>(3, 256, 128, 4), array<int, 4>{3, 2, 1, 0});
+  expect_parallel(DSizes<Index, 4>(8, 80, 129, 8), array<int, 4>{0, 3, 2, 1});
 
   // Ensure 32-bit signed Index partitioning does not overflow on many outer slabs.
   internal::TensorTransposePlan<3, int> plan;
