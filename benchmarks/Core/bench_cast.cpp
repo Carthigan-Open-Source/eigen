@@ -54,7 +54,7 @@ static void BM_CastBfloat16ToFloat(benchmark::State& state) {
         bits = uint16_t((i % 2 ? 0x8000u : 0x0000u) | 0x3f80u | (rng() & 0x7fu));
         break;
       case 1:
-        bits = uint16_t((i % 2 ? 0x8000u : 0x0000u) | (1u + (rng() & 0x7eu)));  // subnormals
+        bits = uint16_t((i % 2 ? 0x8000u : 0x0000u) | (1u + rng() % 0x7fu));  // subnormals
         break;
       case 2:
         bits = uint16_t((i % 2 ? 0x8000u : 0x0000u));  // +/-0
@@ -69,7 +69,7 @@ static void BM_CastBfloat16ToFloat(benchmark::State& state) {
     }
     input(i) = numext::bit_cast<bfloat16>(bits);
   }
-  ArrayXf output = input.template cast<float>();
+  ArrayXf output = input.cast<float>();
   for (Index i = 0; i < size; ++i) {
     const uint32_t expected_bits = static_cast<uint32_t>(numext::bit_cast<uint16_t>(input(i))) << 16;
     if (numext::bit_cast<uint32_t>(output(i)) != expected_bits) {
@@ -79,7 +79,7 @@ static void BM_CastBfloat16ToFloat(benchmark::State& state) {
   }
   for (auto _ : state) {
     benchmark::DoNotOptimize(input.data());
-    output = input.template cast<float>();
+    output = input.cast<float>();
     benchmark::DoNotOptimize(output.data());
     benchmark::ClobberMemory();
   }
