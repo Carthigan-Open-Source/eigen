@@ -1181,8 +1181,8 @@ struct triangular_assignment_unrolls {
  * functions. \tparam UpLo must be either Lower or Upper \tparam Mode must be either 0, UnitDiag, ZeroDiag, or
  * SelfAdjoint
  */
-template <int UpLo, int Mode, int SetOpposite, typename DstEvaluatorTypeT, typename SrcEvaluatorTypeT, typename Functor,
-          int Version = Specialized>
+template <unsigned int UpLo, unsigned int Mode, int SetOpposite, typename DstEvaluatorTypeT, typename SrcEvaluatorTypeT,
+          typename Functor, int Version = Specialized>
 class triangular_dense_assignment_kernel
     : public generic_dense_assignment_kernel<DstEvaluatorTypeT, SrcEvaluatorTypeT, Functor, Version> {
  protected:
@@ -1230,7 +1230,7 @@ class triangular_dense_assignment_kernel
   }
 };
 
-template <int Mode, bool SetOpposite, typename DstXprType, typename SrcXprType, typename Functor>
+template <unsigned int Mode, bool SetOpposite, typename DstXprType, typename SrcXprType, typename Functor>
 EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE void call_triangular_assignment_loop(DstXprType& dst, const SrcXprType& src,
                                                                            const Functor& func) {
   using DstEvaluatorType = evaluator<DstXprType>;
@@ -1248,11 +1248,17 @@ EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE void call_triangular_assignment_loop(DstXp
   Kernel kernel(dstEvaluator, srcEvaluator, func, dst.const_cast_derived());
 
   constexpr bool unroll = triangular_assignment_unrolls<DstEvaluatorType, SrcEvaluatorType>::value;
-  triangular_assignment_loop<Kernel, Mode, unroll ? int(DstXprType::SizeAtCompileTime) : Dynamic, SetOpposite>::run(
-      kernel);
+  using Loop =
+      triangular_assignment_loop<Kernel, Mode, unroll ? int(DstXprType::SizeAtCompileTime) : Dynamic, SetOpposite>;
+#if EIGEN_GCC15_FMADDSUB_BUG
+  EIGEN_IF_CONSTEXPR (Kernel::AffectedByGcc15Bug)
+    gcc15_run_without_slp<Loop>(kernel);
+  else
+#endif
+    Loop::run(kernel);
 }
 
-template <int Mode, bool SetOpposite, typename DstXprType, typename SrcXprType>
+template <unsigned int Mode, bool SetOpposite, typename DstXprType, typename SrcXprType>
 EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE void call_triangular_assignment_loop(DstXprType& dst, const SrcXprType& src) {
   call_triangular_assignment_loop<Mode, SetOpposite>(
       dst, src, internal::assign_op<typename DstXprType::Scalar, typename SrcXprType::Scalar>());

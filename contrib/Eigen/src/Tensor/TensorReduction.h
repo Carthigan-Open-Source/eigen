@@ -124,7 +124,7 @@ struct GenericDimReducer {
   static EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE void reduce(const Self& self, typename Self::Index firstIndex,
                                                            Op& reducer, typename Self::CoeffReturnType* accum) {
     EIGEN_STATIC_ASSERT((DimIndex > 0), YOU_MADE_A_PROGRAMMING_MISTAKE);
-    for (int j = 0; j < self.m_reducedDims[DimIndex]; ++j) {
+    for (typename Self::Index j = 0; j < self.m_reducedDims[DimIndex]; ++j) {
       const typename Self::Index input = firstIndex + j * self.m_reducedStrides[DimIndex];
       GenericDimReducer<DimIndex - 1, Self, Op>::reduce(self, input, reducer, accum);
     }
@@ -134,7 +134,7 @@ template <typename Self, typename Op>
 struct GenericDimReducer<0, Self, Op> {
   static EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE void reduce(const Self& self, typename Self::Index firstIndex,
                                                            Op& reducer, typename Self::CoeffReturnType* accum) {
-    for (int j = 0; j < self.m_reducedDims[0]; ++j) {
+    for (typename Self::Index j = 0; j < self.m_reducedDims[0]; ++j) {
       const typename Self::Index input = firstIndex + j * self.m_reducedStrides[0];
       reducer.reduce(self.m_impl.coeff(input), accum);
     }
@@ -634,7 +634,7 @@ struct TensorReductionEvaluatorBase<const TensorReductionOp<Op, Dims, ArgType, M
 
   // Subset of strides of the input tensor for the non-reduced dimensions.
   // Indexed by output dimensions.
-  static constexpr int NumPreservedStrides = max_n_1<NumOutputDims>::size;
+  static constexpr std::size_t NumPreservedStrides = NumOutputDims > 0 ? NumOutputDims : 1;
 
   // For full reductions
 #if defined(EIGEN_USE_GPU) && (defined(EIGEN_GPUCC))
@@ -1024,7 +1024,7 @@ struct TensorReductionEvaluatorBase<const TensorReductionOp<Op, Dims, ArgType, M
         startInput += index * m_preservedStrides[0];
       }
     } else {
-      for (std::size_t i = 0; i + 1 < NumOutputDims; ++i) {
+      for (std::size_t i = 0; i + 1 < NumPreservedStrides; ++i) {
         // This is index_i in the output tensor.
         const Index idx = index / m_outputStrides[i];
         startInput += idx * m_preservedStrides[i];
@@ -1041,7 +1041,7 @@ struct TensorReductionEvaluatorBase<const TensorReductionOp<Op, Dims, ArgType, M
   }
 
   // Bitmap indicating if an input dimension is reduced or not.
-  array<bool, NumInputDims> m_reduced;
+  array<bool, static_cast<std::size_t>(NumInputDims)> m_reduced;
   // Dimensions of the output of the operation.
   Dimensions m_dimensions;
   // Precomputed strides for the output tensor.
@@ -1056,10 +1056,10 @@ struct TensorReductionEvaluatorBase<const TensorReductionOp<Op, Dims, ArgType, M
 
   // Subset of strides of the input tensor for the reduced dimensions.
   // Indexed by reduced dimensions.
-  array<Index, NumReducedDims> m_reducedStrides;
+  array<Index, static_cast<std::size_t>(NumReducedDims)> m_reducedStrides;
   // Size of the input dimensions that are reduced.
   // Indexed by reduced dimensions.
-  array<Index, NumReducedDims> m_reducedDims;
+  array<Index, static_cast<std::size_t>(NumReducedDims)> m_reducedDims;
 
   // Evaluator for the input expression.
   TensorEvaluator<ArgType, Device> m_impl;

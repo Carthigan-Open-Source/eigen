@@ -77,12 +77,12 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
       internal::array_size<typename TensorEvaluator<EvalRightArgType, Device>::Dimensions>::value;
   static constexpr int ContractDims = internal::array_size<Indices>::value;
 
-  using left_dim_mapper_t = array<Index, LDims>;
-  using right_dim_mapper_t = array<Index, RDims>;
+  using left_dim_mapper_t = array<Index, static_cast<std::size_t>(LDims)>;
+  using right_dim_mapper_t = array<Index, static_cast<std::size_t>(RDims)>;
 
-  using contract_t = array<Index, ContractDims>;
-  using left_nocontract_t = array<Index, LDims - ContractDims>;
-  using right_nocontract_t = array<Index, RDims - ContractDims>;
+  using contract_t = array<Index, static_cast<std::size_t>(ContractDims)>;
+  using left_nocontract_t = array<Index, static_cast<std::size_t>(LDims - ContractDims)>;
+  using right_nocontract_t = array<Index, static_cast<std::size_t>(RDims - ContractDims)>;
 
   static constexpr int NumDims = LDims + RDims - 2 * ContractDims;
 
@@ -478,7 +478,8 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
           // packing), but the first slice won't get notifications from previous
           // kernels.
           for (Index n = 0; n < nn_; n++)
-            state_kernel_[x][m][n].store((x == 0 ? 0 : 1) + (parallel_pack_ ? 2 : 1), std::memory_order_relaxed);
+            state_kernel_[x][m][n].store(static_cast<uint8_t>((x == 0 ? 0 : 1) + (parallel_pack_ ? 2 : 1)),
+                                         std::memory_order_relaxed);
         }
       }
 
@@ -716,6 +717,9 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
 
       size_t size() const { return is_pre_allocated_ ? grain_size_ : blocks_.size(); }
 
+      // Set while kernels still have to read what was packed into these blocks.
+      bool in_use = false;
+
      private:
       bool is_pre_allocated_;
 
@@ -863,6 +867,19 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
       }
     }
 
+    // Claims the calling thread's blocks. Fails if they are in use further up this thread's stack: a packing task can
+    // run inside ThreadPoolInterface::Schedule(), as ThreadPool does when a queue is full. That can only happen while
+    // there is a next slice to schedule, so the shared blocks to fall back to exist (nk_ > 1).
+    template <typename BlockType>
+    bool try_claim(ThreadLocalBlocks<BlockType>& blocks) {
+      if (blocks.in_use) {
+        eigen_assert(nk_ > 1);
+        return false;
+      }
+      blocks.in_use = true;
+      return true;
+    }
+
     // In following two methods (pack_lhs and pack_rhs), if we know for sure
     // that we'll be able to immediately call a kernel with packed data, and do
     // not submit it to the thread pool, we can use thread local memory for
@@ -879,7 +896,7 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
       if (parallelize_by_sharding_dim_only_ && !shard_by_col_ &&
           can_use_thread_local_packed_[m].load(std::memory_order_relaxed)) {
         if (state_kernel_[k % P][m][0].load(std::memory_order_relaxed) == 1) {
-          use_thread_local = true;
+          use_thread_local = try_claim(lhs_thread_local_blocks_.local());
         } else {
           // If we can't guarantee that all kernels in `k` slice will be
           // executed sequentially in current thread, it's no longer safe to use
@@ -900,6 +917,8 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
         signal_switch(k + 1);
         for (Index n = nn_ - 1; n >= 0; n--) {
           bool sync = parallelize_by_sharding_dim_only_ || n == 0;
+          // Release before the last kernel, which can complete the evaluation and destroy this context.
+          if (n == 0 && use_thread_local) lhs_thread_local_blocks_.local().in_use = false;
           signal_kernel(m, n, k, sync, use_thread_local);
         }
       }
@@ -911,7 +930,7 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
       if (parallelize_by_sharding_dim_only_ && shard_by_col_ &&
           can_use_thread_local_packed_[n].load(std::memory_order_relaxed)) {
         if (state_kernel_[k % P][0][n].load(std::memory_order_relaxed) == 1) {
-          use_thread_local = true;
+          use_thread_local = try_claim(rhs_thread_local_blocks_.local());
         } else {
           // If we can't guarantee that all kernels in `k` slice will be
           // executed sequentially in current thread, it's no longer safe to use
@@ -944,6 +963,8 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
         signal_switch(k + 1);
         for (Index m = nm_ - 1; m >= 0; m--) {
           bool sync = parallelize_by_sharding_dim_only_ || m == 0;
+          // Release before the last kernel, which can complete the evaluation and destroy this context.
+          if (m == 0 && use_thread_local) rhs_thread_local_blocks_.local().in_use = false;
           signal_kernel(m, n, k, sync, use_thread_local);
         }
       } else {

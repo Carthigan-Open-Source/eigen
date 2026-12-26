@@ -792,8 +792,8 @@ class gemm_blocking_space<StorageOrder, LhsScalar_, RhsScalar_, MaxRows, MaxCols
   static constexpr int SizeB = plain_enum_max(int(ActualCols) * MaxDepth, 1) + PacketSlack;
 
 #if EIGEN_MAX_STATIC_ALIGN_BYTES >= EIGEN_DEFAULT_ALIGN_BYTES
-  EIGEN_ALIGN_MAX LhsScalar m_staticA[SizeA > 0 ? SizeA : 1];
-  EIGEN_ALIGN_MAX RhsScalar m_staticB[SizeB > 0 ? SizeB : 1];
+  EIGEN_ALIGN_MAX LhsScalar m_staticA[static_cast<std::size_t>(SizeA > 0 ? SizeA : 1)];
+  EIGEN_ALIGN_MAX RhsScalar m_staticB[static_cast<std::size_t>(SizeB > 0 ? SizeB : 1)];
 #else
   EIGEN_ALIGN_MAX char m_staticA[(SizeA > 0 ? SizeA : 1) * sizeof(LhsScalar) + EIGEN_DEFAULT_ALIGN_BYTES - 1];
   EIGEN_ALIGN_MAX char m_staticB[(SizeB > 0 ? SizeB : 1) * sizeof(RhsScalar) + EIGEN_DEFAULT_ALIGN_BYTES - 1];
@@ -903,12 +903,14 @@ namespace internal {
 // to 11 or 8 significand bits (#3158).
 template <typename LhsScalar, typename RhsScalar>
 struct gemm_accumulates_in_float : std::false_type {};
-template <>
-struct gemm_accumulates_in_float<half, half> : std::true_type {};
+template <typename Scalar>
+struct gemm_accumulates_in_float<Scalar, Scalar>
+    : bool_constant<!std::is_same<Scalar, float>::value &&
+                    std::is_same<typename scalar_accumulator<Scalar>::type, float>::value> {};
 // OpenBLAS's sbgemm already accumulates bfloat16 in float; Eigen/Core reaches it only under EIGEN_USE_BLAS.
-#if !(defined(EIGEN_USE_BLAS) && defined(EIGEN_USE_OPENBLAS_BFLOAT16) && EIGEN_USE_OPENBLAS_BFLOAT16)
+#if defined(EIGEN_USE_BLAS) && defined(EIGEN_USE_OPENBLAS_BFLOAT16) && EIGEN_USE_OPENBLAS_BFLOAT16
 template <>
-struct gemm_accumulates_in_float<bfloat16, bfloat16> : std::true_type {};
+struct gemm_accumulates_in_float<bfloat16, bfloat16> : std::false_type {};
 #endif
 
 // blas_traits of a GEMM operand, which also sees through a cast of a real operand with direct access: the packers then
@@ -943,18 +945,6 @@ struct gemm_operand_traits<
 #endif
 template <typename Xpr>
 struct gemm_operand_traits<const Xpr> : gemm_operand_traits<Xpr> {};
-
-template <typename Xpr, int Order = Xpr::Flags & RowMajorBit>
-struct gemm_product_workspace {
-  static constexpr bool Fits =
-      Xpr::MaxSizeAtCompileTime != Dynamic &&
-      (EIGEN_STACK_ALLOCATION_LIMIT == 0 ||
-       std::size_t(Xpr::MaxSizeAtCompileTime) <= EIGEN_STACK_ALLOCATION_LIMIT / sizeof(typename Xpr::Scalar));
-  using type =
-      Matrix<typename Xpr::Scalar, Fits ? Xpr::RowsAtCompileTime : Dynamic, Fits ? Xpr::ColsAtCompileTime : Dynamic,
-             Fits && Xpr::RowsAtCompileTime == 1 && Xpr::ColsAtCompileTime != 1 ? RowMajor : Order,
-             Fits ? Xpr::MaxRowsAtCompileTime : Dynamic, Fits ? Xpr::MaxColsAtCompileTime : Dynamic>;
-};
 
 template <typename Lhs, typename Rhs,
           bool Commutative = blas_product_is_commutative<typename Lhs::Scalar, typename Rhs::Scalar>::value>
@@ -1174,7 +1164,13 @@ struct gemm_product_impl<Lhs, Rhs, true>
  private:
   // One body for both: `overwrite` is a runtime flag, so that assignment and accumulation share one
   // instantiation.
-  template <typename Dest>
+  template <typename Dest, std::enable_if_t<!has_direct_access<Dest>::value, bool> = true>
+  static void scaleAndAddOrEvalTo(Dest& dst, const Lhs& a_lhs, const Rhs& a_rhs, const Scalar& alpha, bool overwrite) {
+    if (evalWithoutGemm(dst, a_lhs, a_rhs, alpha, overwrite)) return;
+    run_on_plain_copy(dst, [&](auto& plain) { scaleAndAddOrEvalTo(plain, a_lhs, a_rhs, alpha, overwrite); });
+  }
+
+  template <typename Dest, std::enable_if_t<has_direct_access<Dest>::value, bool> = true>
   static void scaleAndAddOrEvalTo(Dest& dst, const Lhs& a_lhs, const Rhs& a_rhs, const Scalar& alpha, bool overwrite) {
     scaleAndAddOrEvalTo(gemm_accumulates_in_float<LhsScalar, RhsScalar>(), dst, a_lhs, a_rhs, alpha, overwrite);
   }

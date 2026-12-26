@@ -388,13 +388,15 @@ EIGEN_STRONG_INLINE void pstoreu<bfloat16>(bfloat16* to, const Packet1Xbf& from)
 
 template <>
 EIGEN_DEVICE_FUNC inline Packet1Xbf pgather<bfloat16, Packet1Xbf>(const bfloat16* from, Index stride) {
-  return __riscv_vlse16_v_bf16m1(reinterpret_cast<const __bf16*>(from), stride * sizeof(bfloat16),
+  return __riscv_vlse16_v_bf16m1(reinterpret_cast<const __bf16*>(from),
+                                 stride * static_cast<std::ptrdiff_t>(sizeof(bfloat16)),
                                  unpacket_traits<Packet1Xbf>::size);
 }
 
 template <>
 EIGEN_DEVICE_FUNC inline void pscatter<bfloat16, Packet1Xbf>(bfloat16* to, const Packet1Xbf& from, Index stride) {
-  __riscv_vsse16(reinterpret_cast<__bf16*>(to), stride * sizeof(bfloat16), from, unpacket_traits<Packet1Xbf>::size);
+  __riscv_vsse16(reinterpret_cast<__bf16*>(to), stride * static_cast<std::ptrdiff_t>(sizeof(bfloat16)), from,
+                 unpacket_traits<Packet1Xbf>::size);
 }
 
 template <>
@@ -457,7 +459,7 @@ EIGEN_STRONG_INLINE bfloat16 predux_max<Packet1Xbf>(const Packet1Xbf& a) {
 
 template <int N>
 EIGEN_DEVICE_FUNC inline void ptranspose(PacketBlock<Packet1Xbf, N>& kernel) {
-  bfloat16 buffer[unpacket_traits<Packet1Xbf>::size * N];
+  bfloat16 buffer[static_cast<std::size_t>(unpacket_traits<Packet1Xbf>::size * N)];
   int i = 0;
 
   for (i = 0; i < N; i++) {
@@ -780,13 +782,15 @@ EIGEN_STRONG_INLINE void pstoreu<bfloat16>(bfloat16* to, const Packet2Xbf& from)
 
 template <>
 EIGEN_DEVICE_FUNC inline Packet2Xbf pgather<bfloat16, Packet2Xbf>(const bfloat16* from, Index stride) {
-  return __riscv_vlse16_v_bf16m2(reinterpret_cast<const __bf16*>(from), stride * sizeof(bfloat16),
+  return __riscv_vlse16_v_bf16m2(reinterpret_cast<const __bf16*>(from),
+                                 stride * static_cast<std::ptrdiff_t>(sizeof(bfloat16)),
                                  unpacket_traits<Packet2Xbf>::size);
 }
 
 template <>
 EIGEN_DEVICE_FUNC inline void pscatter<bfloat16, Packet2Xbf>(bfloat16* to, const Packet2Xbf& from, Index stride) {
-  __riscv_vsse16(reinterpret_cast<__bf16*>(to), stride * sizeof(bfloat16), from, unpacket_traits<Packet2Xbf>::size);
+  __riscv_vsse16(reinterpret_cast<__bf16*>(to), stride * static_cast<std::ptrdiff_t>(sizeof(bfloat16)), from,
+                 unpacket_traits<Packet2Xbf>::size);
 }
 
 template <>
@@ -849,7 +853,7 @@ EIGEN_STRONG_INLINE bfloat16 predux_max<Packet2Xbf>(const Packet2Xbf& a) {
 
 template <int N>
 EIGEN_DEVICE_FUNC inline void ptranspose(PacketBlock<Packet2Xbf, N>& kernel) {
-  bfloat16 buffer[unpacket_traits<Packet2Xbf>::size * N];
+  bfloat16 buffer[static_cast<std::size_t>(unpacket_traits<Packet2Xbf>::size * N)];
   int i = 0;
 
   for (i = 0; i < N; i++) {
@@ -872,21 +876,41 @@ predux_half(const Packet2Xbf& a) {
 
 template <>
 EIGEN_STRONG_INLINE Packet1Xbf pcast<Packet1Xs, Packet1Xbf>(const Packet1Xs& a) {
-  return __riscv_vreinterpret_v_i16m1_bf16m1(a);
-}
-
-template <>
-EIGEN_STRONG_INLINE Packet2Xbf pcast<Packet2Xs, Packet2Xbf>(const Packet2Xs& a) {
-  return __riscv_vreinterpret_v_i16m2_bf16m2(a);
+  return F32ToBf16(__riscv_vfwcvt_f_x_v_f32m2(a, unpacket_traits<Packet1Xs>::size));
 }
 
 template <>
 EIGEN_STRONG_INLINE Packet1Xs pcast<Packet1Xbf, Packet1Xs>(const Packet1Xbf& a) {
+  return __riscv_vfncvt_rtz_x_f_w_i16m1(Bf16ToF32(a), unpacket_traits<Packet1Xbf>::size);
+}
+
+template <>
+EIGEN_STRONG_INLINE Packet1Xbf preinterpret<Packet1Xbf, Packet1Xs>(const Packet1Xs& a) {
+  return __riscv_vreinterpret_v_i16m1_bf16m1(a);
+}
+
+template <>
+EIGEN_STRONG_INLINE Packet1Xs preinterpret<Packet1Xs, Packet1Xbf>(const Packet1Xbf& a) {
   return __riscv_vreinterpret_v_bf16m1_i16m1(a);
 }
 
 template <>
+EIGEN_STRONG_INLINE Packet2Xbf pcast<Packet2Xs, Packet2Xbf>(const Packet2Xs& a) {
+  return F32ToBf16(__riscv_vfwcvt_f_x_v_f32m4(a, unpacket_traits<Packet2Xs>::size));
+}
+
+template <>
 EIGEN_STRONG_INLINE Packet2Xs pcast<Packet2Xbf, Packet2Xs>(const Packet2Xbf& a) {
+  return __riscv_vfncvt_rtz_x_f_w_i16m2(Bf16ToF32(a), unpacket_traits<Packet2Xbf>::size);
+}
+
+template <>
+EIGEN_STRONG_INLINE Packet2Xbf preinterpret<Packet2Xbf, Packet2Xs>(const Packet2Xs& a) {
+  return __riscv_vreinterpret_v_i16m2_bf16m2(a);
+}
+
+template <>
+EIGEN_STRONG_INLINE Packet2Xs preinterpret<Packet2Xs, Packet2Xbf>(const Packet2Xbf& a) {
   return __riscv_vreinterpret_v_bf16m2_i16m2(a);
 }
 

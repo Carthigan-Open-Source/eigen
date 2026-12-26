@@ -805,7 +805,7 @@ void test_sparseqr_long_narrow_column() {
       const float norm = float(x) * std::sqrt(float(rows));
       VERIFY(std::abs(std::abs(float(qr.matrixR().coeff(0, 0))) - norm) <= tolerance * norm);
       const Column q = qr.matrixQ() * Column::Unit(rows, 0);
-      VERIFY(std::abs(q.template cast<double>().norm() - 1) <= tolerance);
+      VERIFY(std::abs(q.template cast<double>().norm() - 1) <= double(tolerance));
     }
   }
 }
@@ -852,7 +852,7 @@ struct UnlimitedReal {
   double v;
   UnlimitedReal() : v(0) {}
   UnlimitedReal(double x) : v(x) {}
-  template <typename T, std::enable_if_t<std::is_integral<T>::value, int> = 0>
+  template <typename T, std::enable_if_t<std::is_arithmetic<T>::value, int> = 0>
   explicit UnlimitedReal(T x) : v(static_cast<double>(x)) {}
   explicit operator double() const { return v; }
   UnlimitedReal operator-() const { return -v; }
