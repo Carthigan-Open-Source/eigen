@@ -1631,6 +1631,35 @@ void test_parallel_gemv_contraction() {
       VERIFY_IS_APPROX(async_got.data()[i], ref.data()[i]);
     }
   }
+
+  // Small contractions skip the virtual currentThreadId() lookup when rejected by size or the cost model.
+  {
+    struct CountingThreadIdPool : Eigen::ThreadPoolInterface {
+      explicit CountingThreadIdPool(Eigen::ThreadPool& inner) : pool(inner) {}
+      void Schedule(std::function<void()> fn) override { pool.Schedule(std::move(fn)); }
+      int NumThreads() const override { return pool.NumThreads(); }
+      int CurrentThreadId() const override {
+        ++id_calls;
+        return pool.CurrentThreadId();
+      }
+      Eigen::ThreadPool& pool;
+      mutable int id_calls = 0;
+    };
+    CountingThreadIdPool counting_pool(threads);
+    Eigen::ThreadPoolDevice counting_device(&counting_pool, 4);
+    Eigen::array<DimPair, 1> dims{{DimPair(1, 0)}};
+    const auto run = [&](Index r, Index depth) {
+      Tensor<float, 2, DataLayout> a(r, depth), x(depth, 1), y(r, 1);
+      a.setRandom();
+      x.setRandom();
+      counting_pool.id_calls = 0;
+      y.device(counting_device) = a.contract(x, dims);
+      return counting_pool.id_calls;
+    };
+    VERIFY_IS_EQUAL(run(8, 64), 0);
+    VERIFY_IS_EQUAL(run(256, 8), 0);
+    VERIFY_IS_EQUAL(run(rows, k), 1);
+  }
 }
 
 // Counts its calls. A parallel GEMV applies the output kernel once per chunk, a sequential one once.
@@ -1723,20 +1752,35 @@ void test_parallel_gemv_multiple_dims() {
   verify(got_left);
 }
 
-// A single-row output is computed in parallel without allocating, whether it has rows for every thread of the device or
-// for only two.
+// A single-row output runs in parallel without allocating when row partitioning provides enough chunks for the
+// requested threads, and defers to inner-dimension sharding when a narrow output with a long inner dimension cannot
+// fill them.
 template <int DataLayout>
 void test_parallel_gemv_single_row() {
   TestAllocator test_allocator;
   PoolDevice pool(8, &test_allocator);
-  const Index shapes[][2] = {{2048, 512}, {2048, 4096}, {32, 65536}};
-  for (const auto& shape : shapes) {
+  const Index parallel_shapes[][2] = {{2048, 512}, {2048, 4096}, {128, 16384}};
+  for (const auto& shape : parallel_shapes) {
     const GemvOperands<DataLayout> operands(/*single_column=*/false, /*rows=*/shape[0], /*depth=*/shape[1]);
     Tensor<float, 2, DataLayout> result(operands.ref.dimensions());
     std::atomic<int> calls(0);
     result.device(pool.device) = operands.contraction(CallCountingKernel{calls});
     VERIFY(calls.load() > 1);
     VERIFY_IS_EQUAL(test_allocator.alloc_count(), 0);
+    operands.verify(result);
+  }
+
+  // 32 floats yield only two 64-byte output chunks, whereas inner-dimension sharding exposes more threads across
+  // k = 65536 in both ColMajor a(1, k) * B(k, 32) and the swapped RowMajor A(32, k) * b(k, 1).
+  {
+    const GemvOperands<DataLayout> operands(/*single_column=*/false, /*rows=*/32, /*depth=*/65536);
+    Tensor<float, 2, DataLayout> result(operands.ref.dimensions());
+    std::atomic<int> calls(0);
+    const int alloc_before = test_allocator.alloc_count();
+    result.device(pool.device) = operands.contraction(CallCountingKernel{calls});
+    VERIFY_IS_EQUAL(calls.load(), 1);
+    VERIFY(test_allocator.alloc_count() > alloc_before);
+    VERIFY_IS_EQUAL(test_allocator.alloc_count(), test_allocator.dealloc_count());
     operands.verify(result);
   }
 }

@@ -313,18 +313,13 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
 
   bool tryEvalParallelGemv(internal::bool_constant<true>, Index m, Index n, Index k, Scalar* buffer) const {
     if (this->m_device.numThreads() <= 1) return false;
-    // evalParallelGemv() blocks until the pool has run its chunks. If every worker of the pool blocked there, no thread
-    // would be left to run them.
-    if (this->m_device.currentThreadId() != -1) return false;
     const bool matrix_is_right = (m == 1);
     const Index rows = matrix_is_right ? n : m;
     const bool col_major = matrix_is_right ? this->m_rhs_contracted_dims_trailing : this->m_lhs_inner_dim_contiguous;
+    const Index chunk_align = gemvChunkAlign(col_major);
+    if (rows < 2 * chunk_align) return false;
     const bool row_major = matrix_is_right ? this->m_rhs_inner_dim_contiguous : this->m_lhs_contracted_dims_leading;
     if ((!col_major && !row_major) || (!matrix_is_right && this->m_rhs_inner_dim_reordered)) return false;
-
-    const Index chunk_align = gemvChunkAlign(col_major);
-    const Index total_blocks = rows / chunk_align;
-    if (total_blocks < 2) return false;
 
     const Scalar* lhs_data = this->m_leftImpl.data();
     const Scalar* rhs_data = this->m_rightImpl.data();
@@ -334,8 +329,20 @@ struct TensorEvaluator<const TensorContractionOp<Indices, LeftArgType, RightArgT
     const int num_threads =
         TensorCostModel<ThreadPoolDevice>::numThreads(static_cast<double>(rows), cost, this->m_device.numThreads());
     if (num_threads <= 1) return false;
+    // evalParallelGemv() blocks until the pool has run its chunks. If every worker of the pool blocked there, no thread
+    // would be left to run them.
+    if (this->m_device.currentThreadId() != -1) return false;
 
+    const Index total_blocks = rows / chunk_align;
     const int num_chunks = static_cast<int>(numext::mini<Index>(static_cast<Index>(num_threads), total_blocks));
+    // Defer narrow single-row outputs to inner-dimension sharding when row partitioning provides fewer chunks than the
+    // cost model requests and sharding over k exposes strictly more threads.
+    if (matrix_is_right && num_chunks < num_threads) {
+      const int num_threads_by_k = numThreadsInnerDim(m, n, k);
+      if (num_threads_by_k > num_chunks && shardByInnerDim(m, n, k, num_chunks, num_threads_by_k)) {
+        return false;
+      }
+    }
 
     const Scalar* mat_data = matrix_is_right ? rhs_data : lhs_data;
     const Scalar* vec_data = matrix_is_right ? lhs_data : rhs_data;
