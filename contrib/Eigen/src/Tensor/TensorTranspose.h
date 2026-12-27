@@ -1300,16 +1300,43 @@ EIGEN_STRONG_INLINE bool transpose_interleave_simd(const Scalar* EIGEN_RESTRICT 
   return true;
 }
 
+// Unrolls transpose_deinterleave_step at the template level so -O2 keeps rows in registers instead of spilling them to
+// the stack.
+template <int K, typename Vec, int kCount, typename Scalar>
+struct transpose_deinterleave_unroll {
+  template <int j, std::enable_if_t<(j == kCount), int> = 0>
+  static EIGEN_ALWAYS_INLINE void load(const Scalar*, Vec (&)[kCount][K]) {}
+  template <int j, std::enable_if_t<(j < kCount), int> = 0>
+  static EIGEN_ALWAYS_INLINE void load(const Scalar* src, Vec (&rows)[kCount][K]) {
+    constexpr std::ptrdiff_t kStep = sizeof(Vec) / sizeof(Scalar);
+    TransposeChannels<K, Scalar, Vec>::deinterleave(src + K * j * kStep, rows[j]);
+    load<j + 1>(src, rows);
+  }
+  template <int k, int j, std::enable_if_t<(j == kCount), int> = 0>
+  static EIGEN_ALWAYS_INLINE void store_row(Scalar*, const Vec (&)[kCount][K]) {}
+  template <int k, int j, std::enable_if_t<(j < kCount), int> = 0>
+  static EIGEN_ALWAYS_INLINE void store_row(Scalar* dst, const Vec (&rows)[kCount][K]) {
+    constexpr std::ptrdiff_t kStep = sizeof(Vec) / sizeof(Scalar);
+    TransposeChannelIO::store(dst + j * kStep, rows[j][k]);
+    store_row<k, j + 1>(dst, rows);
+  }
+  template <int k, std::enable_if_t<(k == K), int> = 0>
+  static EIGEN_ALWAYS_INLINE void store(Scalar*, std::ptrdiff_t, const Vec (&)[kCount][K]) {}
+  template <int k, std::enable_if_t<(k < K), int> = 0>
+  static EIGEN_ALWAYS_INLINE void store(Scalar* dst, std::ptrdiff_t dst_row_stride, const Vec (&rows)[kCount][K]) {
+    store_row<k, 0>(dst + k * dst_row_stride, rows);
+    store<k + 1>(dst, dst_row_stride, rows);
+  }
+};
+
 // Deinterleaves kCount registers per row and stores those of one row together.
 template <int K, typename Vec, int kCount, typename Scalar>
 EIGEN_STRONG_INLINE void transpose_deinterleave_step(const Scalar* EIGEN_RESTRICT src, Scalar* EIGEN_RESTRICT dst,
                                                      std::ptrdiff_t dst_row_stride) {
-  constexpr std::ptrdiff_t kStep = sizeof(Vec) / sizeof(Scalar);
   Vec rows[kCount][K];
-  for (int j = 0; j < kCount; ++j) TransposeChannels<K, Scalar, Vec>::deinterleave(src + K * j * kStep, rows[j]);
-  for (int k = 0; k < K; ++k) {
-    for (int j = 0; j < kCount; ++j) TransposeChannelIO::store(dst + k * dst_row_stride + j * kStep, rows[j][k]);
-  }
+  using Unroll = transpose_deinterleave_unroll<K, Vec, kCount, Scalar>;
+  Unroll::template load<0>(src, rows);
+  Unroll::template store<0>(dst, dst_row_stride, rows);
 }
 
 template <int K, typename Vec, typename Scalar,

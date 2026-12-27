@@ -12,6 +12,10 @@
 
 #include <Eigen/Tensor>
 
+#if defined __GNUC__ && __GNUC__ >= 6
+#pragma GCC diagnostic ignored "-Wignored-attributes"
+#endif
+
 using Eigen::array;
 using Eigen::Tensor;
 
@@ -637,6 +641,59 @@ static void check_small_channel_edges() {
 
 template <int DataLayout>
 static void test_shuffling_small_channels() {
+#if defined(EIGEN_VECTORIZE_SSE2)
+  using internal::TransposeChannels;
+  using internal::TransposeWord;
+  STATIC_CHECK(
+      (TransposeChannels<2, uint8_t, __m128i>::kInterleave && TransposeChannels<2, uint8_t, __m128i>::kDeinterleave &&
+       TransposeChannels<2, uint16_t, __m128i>::kInterleave && !TransposeChannels<2, float, __m128i>::kInterleave &&
+       !TransposeChannels<2, double, __m128i>::kInterleave));
+  STATIC_CHECK(
+      (TransposeChannels<4, uint8_t, __m128i>::kInterleave && TransposeChannels<4, uint8_t, __m128i>::kDeinterleave &&
+       TransposeChannels<4, uint16_t, __m128i>::kInterleave && !TransposeChannels<4, float, __m128i>::kInterleave &&
+       !TransposeChannels<4, double, __m128i>::kInterleave));
+  STATIC_CHECK((!TransposeChannels<2, std::string, __m128i>::kInterleave &&
+                !TransposeChannels<2, std::string, __m128i>::kDeinterleave &&
+                !TransposeChannels<4, NonDefaultTrivialScalar, __m128i>::kInterleave));
+  STATIC_CHECK((TransposeChannels<2, TransposeWord<2>, __m128i>::kInterleave));
+#if defined(EIGEN_VECTORIZE_SSSE3)
+  STATIC_CHECK((TransposeChannels<2, uint16_t, __m128i>::kDeinterleave &&
+                TransposeChannels<4, uint16_t, __m128i>::kDeinterleave));
+#else
+  STATIC_CHECK((!TransposeChannels<2, uint16_t, __m128i>::kDeinterleave &&
+                !TransposeChannels<4, uint16_t, __m128i>::kDeinterleave));
+#endif
+#if defined(EIGEN_VECTORIZE_SSSE3) && defined(EIGEN_VECTORIZE_SSE4_1)
+  STATIC_CHECK(
+      (TransposeChannels<3, uint8_t, __m128i>::kInterleave && TransposeChannels<3, uint8_t, __m128i>::kDeinterleave &&
+       TransposeChannels<3, uint16_t, __m128i>::kInterleave && TransposeChannels<3, uint16_t, __m128i>::kDeinterleave &&
+       !TransposeChannels<3, float, __m128i>::kInterleave && !TransposeChannels<3, double, __m128i>::kInterleave &&
+       !TransposeChannels<3, std::string, __m128i>::kInterleave));
+#else
+  STATIC_CHECK((!TransposeChannels<3, uint8_t, __m128i>::kInterleave &&
+                !TransposeChannels<3, uint8_t, __m128i>::kDeinterleave &&
+                !TransposeChannels<3, uint16_t, __m128i>::kInterleave));
+#endif
+#if defined(EIGEN_VECTORIZE_AVX2)
+  STATIC_CHECK(
+      (TransposeChannels<2, uint8_t, __m256i>::kInterleave && TransposeChannels<2, uint16_t, __m256i>::kDeinterleave &&
+       TransposeChannels<2, float, __m256i>::kInterleave && TransposeChannels<2, float, __m256i>::kDeinterleave &&
+       TransposeChannels<2, double, __m256i>::kInterleave && !TransposeChannels<2, double, __m256i>::kDeinterleave &&
+       !TransposeChannels<2, std::complex<double>, __m256i>::kInterleave));
+  STATIC_CHECK(
+      (TransposeChannels<3, uint8_t, __m256i>::kInterleave && TransposeChannels<3, uint16_t, __m256i>::kDeinterleave &&
+       TransposeChannels<3, float, __m256i>::kInterleave && TransposeChannels<3, float, __m256i>::kDeinterleave &&
+       TransposeChannels<3, TransposeWord<4>, __m256i>::kDeinterleave &&
+       !TransposeChannels<3, double, __m256i>::kInterleave && !TransposeChannels<3, double, __m256i>::kDeinterleave &&
+       !TransposeChannels<3, std::string, __m256i>::kInterleave));
+  STATIC_CHECK(
+      (TransposeChannels<4, uint8_t, __m256i>::kInterleave && TransposeChannels<4, float, __m256i>::kInterleave &&
+       TransposeChannels<4, float, __m256i>::kDeinterleave && TransposeChannels<4, double, __m256i>::kInterleave &&
+       !TransposeChannels<4, double, __m256i>::kDeinterleave &&
+       !TransposeChannels<4, std::string, __m256i>::kDeinterleave));
+#endif
+#endif
+
   check_small_channel_edges<uint8_t, DataLayout>();
   check_small_channel_edges<uint16_t, DataLayout>();
   check_small_channel_edges<uint32_t, DataLayout>();
@@ -647,11 +704,16 @@ static void test_shuffling_small_channels() {
     // A 32-bit index type narrower than the ptrdiff_t strides of the kernels.
     check_small_channels<uint8_t, DataLayout>(k, 61);
     check_small_channels<float, DataLayout>(k, 61);
-    // Pairs of uint8_t and of uint16_t move as one 2- or 4-byte element.
+    // Pairs of uint8_t and of uint16_t move as one 2- or 4-byte element. The 300- and 150-word rows reach the 512-byte
+    // alignment peel at an address one scalar past alignment, so not a multiple of the word size.
     check_raw_shuffle<uint8_t, 4, DataLayout>(DSizes<Index, 4>(2, 53, k, 2), array<int, 4>{0, 2, 1, 3});
     check_raw_shuffle<uint8_t, 4, DataLayout>(DSizes<Index, 4>(2, k, 53, 2), array<int, 4>{0, 2, 1, 3});
+    check_raw_shuffle<uint8_t, 4, DataLayout>(DSizes<Index, 4>(2, 300, k, 2), array<int, 4>{0, 2, 1, 3});
+    check_raw_shuffle<uint8_t, 4, DataLayout>(DSizes<Index, 4>(2, k, 300, 2), array<int, 4>{0, 2, 1, 3});
     check_raw_shuffle<uint16_t, 4, DataLayout>(DSizes<Index, 4>(2, 53, k, 2), array<int, 4>{0, 2, 1, 3});
     check_raw_shuffle<uint16_t, 4, DataLayout>(DSizes<Index, 4>(2, k, 53, 2), array<int, 4>{0, 2, 1, 3});
+    check_raw_shuffle<uint16_t, 4, DataLayout>(DSizes<Index, 4>(2, 150, k, 2), array<int, 4>{0, 2, 1, 3});
+    check_raw_shuffle<uint16_t, 4, DataLayout>(DSizes<Index, 4>(2, k, 150, 2), array<int, 4>{0, 2, 1, 3});
     check_raw_shuffle<std::string, 2, DataLayout>(DSizes<Index, 2>(k, 37), array<int, 2>{1, 0});
     check_raw_shuffle<std::string, 2, DataLayout>(DSizes<Index, 2>(37, k), array<int, 2>{1, 0});
   }
