@@ -718,7 +718,7 @@ void gemv_accumulate_is_fused() {
   if (!internal::scalar_madd_uses_fma<Scalar>::value) return;
   using Vec = Matrix<Scalar, Dynamic, 1>;
   const Scalar eps = NumTraits<Scalar>::epsilon(), one_plus_eps = Scalar(1) + eps;
-  const Index max_rows = 9 * internal::packet_traits<Scalar>::size;
+  const Index max_rows = 10 * internal::packet_traits<Scalar>::size - 1;
   for (Index rows = 2; rows <= max_rows; ++rows) {
     Matrix<Scalar, Dynamic, Dynamic, StorageOrder> A(rows, 3);
     A << Vec::Constant(rows, one_plus_eps), Vec::Zero(rows), Vec::Zero(rows);
@@ -826,7 +826,7 @@ void gemv_overwrite_edge_cases_impl() {
     verify_gemv_result(dst, expected, A.cwiseAbs() * x.cwiseAbs());
   };
   // Every combination of full and partial packets of rows, and a depth that reaches the row-major SME kernel.
-  const Index max_rows = 9 * internal::packet_traits<Scalar>::size;
+  const Index max_rows = 10 * internal::packet_traits<Scalar>::size - 1;
   for (Index rows = 1; rows <= max_rows; ++rows) check_overwrite(Mat::Random(rows, 3));
   check_overwrite(Mat::Random(150, 800));
 
@@ -1700,6 +1700,7 @@ EIGEN_DECLARE_TEST(product_large) {
   CALL_SUBTEST_6(gemv_custom_and_dispatch_edge_cases<0>());
   CALL_SUBTEST_7((gemv_overwrite_edge_cases_impl<std::complex<double>, ColMajor>()));
   CALL_SUBTEST_7((gemv_overwrite_edge_cases_impl<std::complex<double>, RowMajor>()));
+  CALL_SUBTEST_7(gemv_signed_zero_parity<std::complex<double>>());
   CALL_SUBTEST_11(gemv_16bit_overwrite_edge_cases<Eigen::bfloat16>());
   CALL_SUBTEST_12(gemv_16bit_overwrite_edge_cases<Eigen::half>());
 #if defined(__unix__) && \

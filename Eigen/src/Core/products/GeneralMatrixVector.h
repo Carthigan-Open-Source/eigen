@@ -209,6 +209,15 @@ EIGEN_DEVICE_FUNC EIGEN_ALWAYS_INLINE void gemv_store_scalars(bool overwrite, Re
   }
 }
 
+// Keep the column-major kernel out of line under EIGEN_COMP_GNUC_STRICT (matching EIGEN_GEMM_NO_CLONE) so callers and
+// overwrite modes share one copy without cloning; leave it inline elsewhere so compilers such as Clang can specialize
+// small fixed-size calls and drop unused passes (note: EIGEN_COMP_GNUC_STRICT excludes MinGW GCC).
+#if EIGEN_COMP_GNUC_STRICT
+#define EIGEN_GEMV_COL_INLINE EIGEN_DONT_INLINE EIGEN_GEMM_NO_CLONE
+#else
+#define EIGEN_GEMV_COL_INLINE inline
+#endif
+
 /* Optimized col-major matrix * vector product:
  * This algorithm processes the matrix per vertical panels,
  * which are then processed horizontally per chunk of 8*PacketSize x 1 vertical segments.
@@ -279,11 +288,9 @@ struct general_matrix_vector_product<Index, LhsScalar, LhsMapper, ColMajor, Conj
       conj_helper<LhsPacket, RhsPacket, ConjugateLhs, ConjugateRhs>&, bool, Index) {}
 
  private:
-  EIGEN_DEVICE_FUNC EIGEN_DONT_INLINE EIGEN_GEMM_NO_CLONE static void run_impl(Index rows, Index cols,
-                                                                               const LhsMapper& lhs,
-                                                                               const RhsMapper& rhs, ResScalar* res,
-                                                                               Index resIncr, RhsScalar alpha,
-                                                                               bool overwrite);
+  EIGEN_DEVICE_FUNC EIGEN_GEMV_COL_INLINE static void run_impl(Index rows, Index cols, const LhsMapper& lhs,
+                                                               const RhsMapper& rhs, ResScalar* res, Index resIncr,
+                                                               RhsScalar alpha, bool overwrite);
 };
 
 // Apple AArch64 cores have four FMA pipes of latency four: the col-major kernel's eight accumulator chains sustain half
@@ -293,6 +300,34 @@ static constexpr bool kGemvColMajorSixteenPackets = true;
 #else
 static constexpr bool kGemvColMajorSixteenPackets = false;
 #endif
+
+template <typename Packet>
+EIGEN_DEVICE_FUNC EIGEN_ALWAYS_INLINE Packet gemv_overwrite_zero_impl(std::false_type) {
+  return pzero(Packet{});
+}
+#if EIGEN_COMP_MSVC_STRICT && !defined(EIGEN_GPUCC) && !defined(__SYCL_DEVICE_ONLY__)
+// MSVC folds x + _mm_setzero_ps() (and its double/AVX counterparts) to x under /fp:precise, keeping -0 instead of
+// matching accumulation onto zero. Load from static storage for overwritable floating-point packets only, avoiding
+// static locals on custom or integer scalars, clang-cl, and GPU/SYCL builds (EIGEN_GPUCC also disables host SIMD).
+template <typename Packet>
+EIGEN_DEVICE_FUNC EIGEN_ALWAYS_INLINE Packet gemv_overwrite_zero_impl(std::true_type) {
+  using Scalar = typename unpacket_traits<Packet>::type;
+  static const Scalar zeros[unpacket_traits<Packet>::size] = {};
+  return ploadu<Packet>(zeros);
+}
+#endif
+template <typename Packet>
+EIGEN_DEVICE_FUNC EIGEN_ALWAYS_INLINE Packet gemv_overwrite_zero() {
+#if EIGEN_COMP_MSVC_STRICT && !defined(EIGEN_GPUCC) && !defined(__SYCL_DEVICE_ONLY__)
+  using Scalar = typename unpacket_traits<Packet>::type;
+  constexpr bool LoadFromMemory = bool(unpacket_traits<Packet>::vectorizable) &&
+                                  gebp_overwritable_scalar<Scalar>::value &&
+                                  std::is_floating_point<typename NumTraits<Scalar>::Real>::value;
+  return gemv_overwrite_zero_impl<Packet>(bool_constant<LoadFromMemory>());
+#else
+  return gemv_overwrite_zero_impl<Packet>(std::false_type());
+#endif
+}
 
 // Integer-sequence helper for col-major GEMV full-packet row blocks.
 template <int N>
@@ -332,7 +367,7 @@ struct gemv_colmajor_unroller {
   EIGEN_DEVICE_FUNC static EIGEN_ALWAYS_INLINE void store_one(const ResPacket* c, ResScalar* res, Index i,
                                                               const ResPacket& palpha, bool overwrite) {
     ResScalar* r = res + i + ResStride * K;
-    pstoreu(r, pmadd(c[K], palpha, overwrite ? pzero(ResPacket{}) : ploadu<ResPacket>(r)));
+    pstoreu(r, pmadd(c[K], palpha, overwrite ? gemv_overwrite_zero<ResPacket>() : ploadu<ResPacket>(r)));
   }
 
   template <typename ResPacket, int ResStride, typename ResScalar, typename Index, int... K>
@@ -401,10 +436,10 @@ general_matrix_vector_product<Index, LhsScalar, LhsMapper, ColMajor, ConjugateLh
   } while (++j < jend);
   Unroller::template store<ResPacket, ResPacketSize>(c, res, i, palpha, overwrite);
   EIGEN_IF_CONSTEXPR (Segment) {
-    pstoreuSegment(
-        res + iseg,
-        pmadd(c_seg, palpha, overwrite ? pzero(ResPacket{}) : ploaduSegment<ResPacket>(res + iseg, 0, count)), 0,
-        count);
+    pstoreuSegment(res + iseg,
+                   pmadd(c_seg, palpha,
+                         overwrite ? gemv_overwrite_zero<ResPacket>() : ploaduSegment<ResPacket>(res + iseg, 0, count)),
+                   0, count);
   }
 }
 
@@ -440,7 +475,7 @@ EIGEN_DEVICE_FUNC EIGEN_DONT_INLINE void general_matrix_vector_product<
 
 template <typename Index, typename LhsScalar, typename LhsMapper, bool ConjugateLhs, typename RhsScalar,
           typename RhsMapper, bool ConjugateRhs, int Version>
-EIGEN_DEVICE_FUNC EIGEN_DONT_INLINE EIGEN_GEMM_NO_CLONE void
+EIGEN_DEVICE_FUNC EIGEN_GEMV_COL_INLINE void
 general_matrix_vector_product<Index, LhsScalar, LhsMapper, ColMajor, ConjugateLhs, RhsScalar, RhsMapper, ConjugateRhs,
                               Version>::run_impl(Index rows, Index cols, const LhsMapper& alhs, const RhsMapper& rhs,
                                                  ResScalar* res, Index resIncr, RhsScalar alpha, bool overwrite) {
@@ -551,7 +586,8 @@ general_matrix_vector_product<Index, LhsScalar, LhsMapper, ColMajor, ConjugateLh
                 gemv_packet_loader<LhsPacketHalf, RhsPacketHalf, ColMajor, LhsAlignment>::run(lhs, i + 0, j), b0, c0);
           }
           ResScalar* r = res + i;
-          pstoreu(r, pmadd(c0, palpha_half, overwrite_pass ? pzero(ResPacketHalf{}) : ploadu<ResPacketHalf>(r)));
+          pstoreu(r, pmadd(c0, palpha_half,
+                           overwrite_pass ? gemv_overwrite_zero<ResPacketHalf>() : ploadu<ResPacketHalf>(r)));
           i += ResPacketSizeHalf;
         }
       }
@@ -565,8 +601,8 @@ general_matrix_vector_product<Index, LhsScalar, LhsMapper, ColMajor, ConjugateLh
                 c0);
           }
           ResScalar* r = res + i;
-          pstoreu(r,
-                  pmadd(c0, palpha_quarter, overwrite_pass ? pzero(ResPacketQuarter{}) : ploadu<ResPacketQuarter>(r)));
+          pstoreu(r, pmadd(c0, palpha_quarter,
+                           overwrite_pass ? gemv_overwrite_zero<ResPacketQuarter>() : ploadu<ResPacketQuarter>(r)));
           i += ResPacketSizeQuarter;
         }
       }
@@ -578,6 +614,8 @@ general_matrix_vector_product<Index, LhsScalar, LhsMapper, ColMajor, ConjugateLh
     }
   }
 }
+
+#undef EIGEN_GEMV_COL_INLINE
 
 /* Optimized row-major matrix * vector product:
  * This algorithm processes 4 rows at once that allows to both reduce
