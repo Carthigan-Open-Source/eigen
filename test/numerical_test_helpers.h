@@ -191,7 +191,7 @@ S test_relative_error(const ParametrizedLine<S, D, O>& a, const ParametrizedLine
 }
 
 template <typename S, int D>
-S test_relative_error(const AlignedBox<S, D>& a, const AlignedBox<S, D>& b) {
+auto test_relative_error(const AlignedBox<S, D>& a, const AlignedBox<S, D>& b) {
   return (std::max)(test_relative_error((a.min)(), (b.min)()), test_relative_error((a.max)(), (b.max)()));
 }
 
@@ -420,8 +420,8 @@ void verify_values_match_scaled(const MatrixBase<Derived>& values, const MatrixB
 namespace test {
 
 template <typename T>
-Map<const Array<unsigned char, sizeof(T), 1>> bits(const T& x) {
-  return Map<const Array<unsigned char, sizeof(T), 1>>(reinterpret_cast<const unsigned char*>(&x));
+Map<const Array<unsigned char, static_cast<int>(sizeof(T)), 1>> bits(const T& x) {
+  return Map<const Array<unsigned char, static_cast<int>(sizeof(T)), 1>>(reinterpret_cast<const unsigned char*>(&x));
 }
 
 template <typename T>
