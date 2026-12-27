@@ -201,6 +201,7 @@ struct packet_traits<float> : default_packet_traits {
     HasPow = 1,
     HasSqrt = 1,
     HasCbrt = 1,
+    HasRcbrt = 1,
 #if !EIGEN_COMP_CLANG
     HasRsqrt = 1,
 #else
@@ -1570,6 +1571,14 @@ template <>
 EIGEN_ALWAYS_INLINE Packet8bf ploadu_partial<Packet8bf>(const bfloat16* from, const Index n, const Index offset) {
   return ploadu_partial_common<Packet8us>(reinterpret_cast<const unsigned short int*>(from), n, offset);
 }
+#ifdef _ARCH_PWR9
+// A cast to Packet4f reads four coefficients.
+template <>
+EIGEN_ALWAYS_INLINE Packet8bf ploaduSegment<Packet8bf>(const bfloat16* from, Index begin, Index count) {
+  eigen_assert(begin >= 0 && count >= 0 && begin + count <= 8);
+  return ploadu_partial<Packet8bf>(from + begin, count, begin);
+}
+#endif
 template <>
 EIGEN_ALWAYS_INLINE Packet16c ploadu_partial<Packet16c>(const signed char* from, const Index n, const Index offset) {
   return ploadu_partial_common<Packet16c>(from, n, offset);
@@ -3164,6 +3173,7 @@ struct packet_traits<double> : default_packet_traits {
     HasExpm1 = 1,
     HasSqrt = 1,
     HasCbrt = 1,
+    HasRcbrt = 1,
 #if !EIGEN_COMP_CLANG
     HasRsqrt = 1,
 #else
