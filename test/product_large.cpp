@@ -711,11 +711,15 @@ void gemv_signed_zero_parity() {
   gemv_verify_bitwise_equal(s1_eq.reshaped(), s1_add.reshaped());
 }
 
-// y += alpha * A * x rounds once per coefficient where numext::madd fuses: (1 + e) * (1 + e) - (1 + 2 * e) = e^2.
+// Built-in y += alpha * A * x rounds once per coefficient where numext::madd (and column-major pmadd) fuses:
+// (1 + e) * (1 + e) - (1 + 2 * e) = e^2.
 template <typename Scalar, int StorageOrder>
 void gemv_accumulate_is_fused() {
-#ifndef EIGEN_USE_BLAS
+#if !defined(EIGEN_USE_BLAS) && (defined(EIGEN_VECTORIZE_GENERIC) || !defined(EIGEN_VECTORIZE_VSX))
   if (!internal::scalar_madd_uses_fma<Scalar>::value) return;
+  if (StorageOrder == ColMajor && bool(internal::packet_traits<Scalar>::Vectorizable) &&
+      !internal::is_fused_madd<typename internal::packet_traits<Scalar>::type>::value)
+    return;
   using Vec = Matrix<Scalar, Dynamic, 1>;
   const Scalar eps = NumTraits<Scalar>::epsilon(), one_plus_eps = Scalar(1) + eps;
   const Index max_rows = 10 * internal::packet_traits<Scalar>::size - 1;
