@@ -946,6 +946,12 @@ struct gemm_operand_traits<
 template <typename Xpr>
 struct gemm_operand_traits<const Xpr> : gemm_operand_traits<Xpr> {};
 
+// The operand of a kernel that takes a matrix as a pointer and an outer stride, which requires a unit inner stride.
+// blas_traits also gives direct access to strided compile-time vectors; those are copied.
+template <typename Xpr, typename Access = typename blas_traits<Xpr>::DirectLinearAccessType>
+using outer_stride_access_t = std::conditional_t<inner_stride_at_compile_time<remove_all_t<Access>>::value == 1, Access,
+                                                 typename gemm_product_workspace<remove_all_t<Access>>::type>;
+
 template <typename Lhs, typename Rhs,
           bool Commutative = blas_product_is_commutative<typename Lhs::Scalar, typename Rhs::Scalar>::value>
 struct gemm_product_impl;
@@ -1164,10 +1170,25 @@ struct gemm_product_impl<Lhs, Rhs, true>
  private:
   // One body for both: `overwrite` is a runtime flag, so that assignment and accumulation share one
   // instantiation.
+
+  // The kernels write through a destination's data(), so without direct access they compute the product in a plain
+  // object. It is then assigned or added once, since dst can repeat an index: "=" keeps the last coefficient there, and
+  // "+=" every contribution. Never inlined: a stack buffer lives until the enclosing function returns.
   template <typename Dest, std::enable_if_t<!has_direct_access<Dest>::value, bool> = true>
-  static void scaleAndAddOrEvalTo(Dest& dst, const Lhs& a_lhs, const Rhs& a_rhs, const Scalar& alpha, bool overwrite) {
-    if (evalWithoutGemm(dst, a_lhs, a_rhs, alpha, overwrite)) return;
-    run_on_plain_copy(dst, [&](auto& plain) { scaleAndAddOrEvalTo(plain, a_lhs, a_rhs, alpha, overwrite); });
+  static EIGEN_DONT_INLINE void scaleAndAddOrEvalTo(Dest& dst, const Lhs& a_lhs, const Rhs& a_rhs, const Scalar& alpha,
+                                                    bool overwrite) {
+    if (dst.size() == 0 || a_lhs.cols() == 0) {
+      if (overwrite) dst.setZero();
+      return;
+    }
+    plain_copy_buffer<Dest> buffer;
+    ei_declare_aligned_stack_constructed_variable(typename Dest::Scalar, plain_data, dst.size(), buffer.data());
+    Map<typename Dest::PlainObject> plain(plain_data, dst.rows(), dst.cols());
+    scaleAndEvalTo(plain, a_lhs, a_rhs, alpha);
+    if (overwrite)
+      call_assignment_no_alias(dst, plain);
+    else
+      call_assignment_no_alias(dst, plain, add_assign_op<typename Dest::Scalar, typename Dest::Scalar>());
   }
 
   template <typename Dest, std::enable_if_t<has_direct_access<Dest>::value, bool> = true>

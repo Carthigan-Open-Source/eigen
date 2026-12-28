@@ -648,7 +648,8 @@ template <typename Scalar, std::enable_if_t<!internal::packet_traits<Scalar>::Ha
 void pow_exponent_one_test() {}
 
 // A packet of equal coefficients pow(x, y) raises FE_OVERFLOW, and in float FE_UNDERFLOW, where the result does, and
-// nothing for infinite operands. The double kernel does not raise FE_UNDERFLOW.
+// nothing for infinite operands. The double kernel does not raise FE_UNDERFLOW when scaling the result into the
+// subnormal range or to zero.
 template <typename Scalar, std::enable_if_t<internal::packet_traits<Scalar>::HasPow, int> = 0>
 void pow_exceptions_test() {
   using Packet = typename internal::packet_traits<Scalar>::type;
@@ -691,6 +692,69 @@ void pow_exceptions_test() {
 }
 template <typename Scalar, std::enable_if_t<!internal::packet_traits<Scalar>::HasPow, int> = 0>
 void pow_exceptions_test() {}
+
+// Directed rounding of y log2(x) can leave a fraction outside [-1/2, 1/2], where a fit of 2^f is not accurate.
+template <typename Scalar, std::enable_if_t<internal::packet_traits<Scalar>::HasPow, int> = 0>
+void pow_directed_rounding_test() {
+#if defined(FE_UPWARD) && defined(FE_DOWNWARD) && defined(FE_TOWARDZERO)
+  const Index size = 256 * internal::packet_traits<Scalar>::size;
+  // Eigen and std::pow are each off by about one ulp at most, and an ulp of v is at most epsilon |v|.
+  const Scalar tolerance = Scalar(2) * NumTraits<Scalar>::epsilon();
+  const Scalar denorm_min = std::numeric_limits<Scalar>::denorm_min();
+  const Scalar highest = NumTraits<Scalar>::highest();
+  const Scalar max_log2 = Scalar(NumTraits<Scalar>::max_exponent());
+  const bool flushes = packet_path_flushes_subnormals<Scalar>();
+  ArrayX<Scalar> x(size), y(size), expected(size), result(size);
+  // Beyond the range either neighbor will do: infinity or the largest number, zero or the smallest one.
+  const auto clamped = [&](Scalar v) { return v > highest ? highest : v; };
+  const auto verify = [&] {
+    for (Index i = 0; i < size; ++i) expected(i) = std::pow(x(i), y(i));
+    const int saved = std::fegetround();
+    for (const int mode : {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+      if (std::fesetround(mode) != 0) continue;
+      packet_pow(x, y, result);
+      std::fesetround(saved);
+      for (Index i = 0; i < size; ++i) {
+        Scalar bound = tolerance * expected(i);
+        if (expected(i) < (std::numeric_limits<Scalar>::min)()) bound = denorm_min;
+        if (expected(i) > highest) bound = Scalar(0);
+        VERIFY(std::abs(clamped(result(i)) - clamped(expected(i))) <= bound);
+        VERIFY(!std::signbit(result(i)));
+      }
+    }
+  };
+  for (Index i = 0; i < size; ++i) {
+    x(i) = std::exp2(internal::random<Scalar>(Scalar(-6), Scalar(6)));
+    y(i) = internal::random<Scalar>(Scalar(-8), Scalar(8));
+  }
+  verify();
+  // A large |y log2(x)| magnifies the error of the logarithm. First normal results, then those around both ends of the
+  // range: normal, subnormal, just beyond it, and in every fourth lane far beyond it. Every third x is next to
+  // sqrt(1/2) or sqrt(2), where the kernels change the exponent they split off, and where the steps of the double one
+  // are exact only by a narrow margin. In the second part every fifth x is subnormal. Where packets flush subnormals,
+  // that part is only about the upper end of the range.
+  for (const bool extreme : {false, true}) {
+    const Scalar low = extreme ? max_log2 - Scalar(4) : Scalar(0);
+    const Scalar high = extreme ? max_log2 + Scalar(2 * NumTraits<Scalar>::digits()) : max_log2 - Scalar(4);
+    for (Index i = 0; i < size; ++i) {
+      do {
+        x(i) = internal::random<Scalar>(Scalar(0.5), Scalar(2));
+      } while (x(i) == Scalar(1));
+      if (i % 3 == 0) {
+        const Scalar ulps = Scalar(internal::random<int>(-4, 4));
+        x(i) = numext::sqrt(Scalar(i % 2 == 0 ? 2 : 0.5)) * (Scalar(1) + ulps * NumTraits<Scalar>::epsilon());
+      }
+      if (extreme && !flushes && i % 5 == 0) x(i) = Scalar(internal::random<int>(1, 1 << 20)) * denorm_min;
+      const Scalar sign = (extreme && flushes) || internal::random<bool>() ? Scalar(1) : Scalar(-1);
+      y(i) = sign * internal::random<Scalar>(low, high) / numext::log2(x(i));
+      if (extreme && i % 4 == 0) y(i) *= Scalar(16);
+    }
+    verify();
+  }
+#endif
+}
+template <typename Scalar, std::enable_if_t<!internal::packet_traits<Scalar>::HasPow, int> = 0>
+void pow_directed_rounding_test() {}
 
 // pow(x, +-y) for x = +-(1 - eps/2), the |x| nearest 1, and y = 1.5 max_exponent ln(2) / eps: x^y = 2^(-0.75
 // max_exponent) and x^-y = 2^(0.75 max_exponent) are normal, although (1 + eps)^y overflows. Both the array and the
@@ -797,6 +861,8 @@ void float_pow_test() {
   pow_exponent_one_test<double>();
   pow_exceptions_test<float>();
   pow_exceptions_test<double>();
+  pow_directed_rounding_test<float>();
+  pow_directed_rounding_test<double>();
   pow_near_one_huge_exponent_test<float>();
   pow_near_one_huge_exponent_test<double>();
 }
@@ -1863,21 +1929,51 @@ void cast_truncation_test() {
   for (Index k = 0; k < Size; ++k) VERIFY_IS_EQUAL(dst(k), static_cast<int>(src(k)));
 }
 
+namespace Eigen {
+namespace internal {
+// The identity, with the loaded packet opaque to the compiler. Otherwise it can fold the load into the cast as a VEX
+// memory operand, which does not check alignment.
+template <typename Scalar>
+struct test_opaque_load_op {
+  Scalar operator()(const Scalar& a) const { return a; }
+  template <typename Packet>
+  Packet packetOp(const Packet& a) const {
+    Packet x = a;
+    pbarrier(x);
+    return x;
+  }
+};
+template <typename Scalar>
+struct functor_traits<test_opaque_load_op<Scalar>> {
+  static constexpr int Cost = 1;
+  static constexpr bool PacketAccess = packet_traits<Scalar>::Vectorizable;
+};
+}  // namespace internal
+}  // namespace Eigen
+
 // A destination that is less aligned than its packets: the packet loop starts at its first aligned coefficient, which
 // is not a multiple of the packet size. There, the coefficients of a narrower source are aligned on fewer bytes than
-// those of the destination. square() reads the source packet twice, which keeps optimizers from folding its load.
-template <typename SrcType, typename DstType, int MapAlignment>
+// those of the destination.
+template <typename SrcType, typename DstType, int SrcAlignment, int DstAlignment>
 void cast_underaligned_dst_test() {
   constexpr Index Size = 67;
   constexpr Index MaxOffset = 64 / Index(sizeof(DstType));
-  EIGEN_ALIGN_TO_BOUNDARY(64) SrcType srcData[Size];
-  EIGEN_ALIGN_TO_BOUNDARY(64) DstType dstData[static_cast<std::size_t>(MaxOffset + Size)];
-  Map<Array<SrcType, Dynamic, 1>, MapAlignment> src(srcData, Size);
-  for (Index k = 0; k < Size; ++k) src(k) = SrcType(int(k % 32));
-  for (Index offset = 0; offset <= MaxOffset; offset += MapAlignment / Index(sizeof(DstType))) {
-    Map<Array<DstType, Dynamic, 1>, MapAlignment> dst(dstData + offset, Size);
-    dst = src.square().template cast<DstType>();
-    for (Index k = 0; k < Size; ++k) VERIFY_IS_EQUAL(dst(k), DstType(int((k % 32) * (k % 32))));
+  // Static: GCC's AddressSanitizer does not align every stack object on 64 bytes, see main.h.
+  EIGEN_ALIGN_TO_BOUNDARY(64) static SrcType srcData[Size];
+  EIGEN_ALIGN_TO_BOUNDARY(64) static DstType dstData[static_cast<std::size_t>(MaxOffset + Size)];
+  for (Index k = 0; k < Size; ++k) srcData[k] = SrcType(int(k));
+  const DstType untouched(-1);
+  for (Index size : {Index(0), Index(1), Size}) {
+    Map<const Array<SrcType, Dynamic, 1>, SrcAlignment> src(srcData, size);
+    for (Index offset = 0; offset <= MaxOffset; offset += DstAlignment / Index(sizeof(DstType))) {
+      for (DstType& x : dstData) x = untouched;
+      Map<Array<DstType, Dynamic, 1>, DstAlignment> dst(dstData + offset, size);
+      dst = src.unaryExpr(internal::test_opaque_load_op<SrcType>()).template cast<DstType>();
+      for (Index k = 0; k < MaxOffset + Size; ++k) {
+        const bool written = k >= offset && k < offset + size;
+        VERIFY_IS_EQUAL(dstData[k], written ? DstType(int(k - offset)) : untouched);
+      }
+    }
   }
 }
 
@@ -2192,12 +2288,16 @@ EIGEN_DECLARE_TEST(array_cwise) {
     CALL_SUBTEST_28((cast_truncation_test<double, 8>()));
     CALL_SUBTEST_28((cast_truncation_test<double, 16>()));
     CALL_SUBTEST_28((cast_truncation_test<float, 16>()));
-    CALL_SUBTEST_28((cast_underaligned_dst_test<float, double, Aligned16>()));
-    CALL_SUBTEST_28((cast_underaligned_dst_test<float, double, Aligned32>()));
-    CALL_SUBTEST_28((cast_underaligned_dst_test<int32_t, double, Aligned16>()));
-    CALL_SUBTEST_28((cast_underaligned_dst_test<half, float, Aligned16>()));
-    CALL_SUBTEST_28((cast_underaligned_dst_test<half, float, Aligned32>()));
-    CALL_SUBTEST_28((cast_underaligned_dst_test<double, float, Aligned16>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<float, double, Aligned16, Aligned16>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<float, double, Aligned32, Aligned16>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<float, double, Aligned64, Aligned32>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<int32_t, double, Aligned32, Aligned16>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<int32_t, double, Aligned64, Aligned32>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<half, float, Aligned32, Aligned16>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<half, float, Aligned64, Aligned32>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<bfloat16, float, Aligned32, Aligned16>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<bfloat16, float, Aligned64, Aligned32>()));
+    CALL_SUBTEST_28((cast_underaligned_dst_test<double, float, Aligned32, Aligned16>()));
     // QEMU, which runs the ppc64le tests, emulates xscvsxdsp and xscvuxdsp through double, so they round twice.
 #if !EIGEN_ARCH_PPC
     CALL_SUBTEST_28((int64_to_float_cast_test<int64_t, Dynamic>(17)));
