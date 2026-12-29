@@ -3,6 +3,7 @@
 
 #define EIGEN_USE_LAPACKE
 #include "main.h"
+#include "fp_control.h"
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/LU>
@@ -121,6 +122,12 @@ EIGEN_PIVOTED_QR_PROBES(z, lapack_complex_double)
 #undef EIGEN_QR_PROBES
 #undef EIGEN_PIVOTED_QR_PROBES
 
+// The types that dispatch to LAPACKE are checked in check_qr_lapacke_empty(). These must keep Eigen's own algorithm:
+// geqp3 takes no inner stride, and writes the permutation as lapack_int.
+STATIC_CHECK((!internal::use_colpiv_qr_lapacke<Matrix3d, lapack_int>::value));
+STATIC_CHECK((!internal::use_colpiv_qr_lapacke<Ref<MatrixXd, 0, Stride<Dynamic, Dynamic>>, lapack_int>::value));
+STATIC_CHECK((!internal::use_colpiv_qr_lapacke<MatrixXd, short>::value));
+
 template <int>
 void colpiv_qr_lapacke_rejected_input() {
   const MatrixXd A = MatrixXd::Random(6, 4);
@@ -132,6 +139,13 @@ void colpiv_qr_lapacke_rejected_input() {
   const MatrixXd R = qr.matrixR().triangularView<Upper>();
   VERIFY_IS_APPROX(qr.householderQ() * R, A * qr.colsPermutation());
   VERIFY_IS_APPROX(A * qr.solve(b), b);
+
+  MatrixXd storage = A;
+  Ref<MatrixXd> ref(storage);
+  ColPivHouseholderQR<Ref<MatrixXd>> inplaceQr(ref);
+  VERIFY_IS_EQUAL(geqp3_calls, geqp3Before + 2);
+  VERIFY_IS_EQUAL(inplaceQr.matrixQR().data(), storage.data());
+  VERIFY_IS_APPROX(A * inplaceQr.solve(b), b);
 }
 
 // LAPACK addresses a matrix by its leading dimension only, so an in-place factorization of a Ref with an inner stride
@@ -253,10 +267,57 @@ void schur_lapacke_rejected_input() {
   VERIFY_IS_EQUAL(complex_schur_calls, complexBefore + 2);
 }
 
+// xGEES loses a tiny matrix where the hardware flushes subnormals, so Eigen's own algorithm decomposes it.
+template <int Options>
+void schur_lapacke_tiny_input() {
+  using RealMatrix = Matrix<double, Dynamic, Dynamic, Options>;
+  using ComplexMatrix = Matrix<std::complex<double>, Dynamic, Dynamic, Options>;
+  RealMatrix real(3, 3);
+  real << 1, 2, 3, 4, 5, 6, 7, 8, 10;
+  const ComplexMatrix complex = real * std::complex<double>(1, -2);
+  const double unit = std::ldexp(std::numeric_limits<double>::denorm_min(), 20);
+  const RealMatrix tinyReal = real * unit;
+  const ComplexMatrix tinyComplex = complex * unit;
+  // T is rounded to multiples of 2^-20 unit.
+  const double bound = std::ldexp(1.0, -18);
+  forEachFlushToZeroMode([&](FlushToZeroMode) {
+    const int realBefore = real_schur_calls, complexBefore = complex_schur_calls;
+    const RealSchur<RealMatrix> realSchur(tinyReal);
+    const ComplexSchur<ComplexMatrix> complexSchur(tinyComplex);
+    const ScopedFlushToZero gradual(FlushToZeroMode::None);  // for the checks
+    VERIFY_IS_EQUAL(real_schur_calls, realBefore);
+    VERIFY_IS_EQUAL(complex_schur_calls, complexBefore);
+
+    VERIFY_IS_EQUAL(realSchur.info(), Success);
+    const RealMatrix& u = realSchur.matrixU();
+    const RealMatrix t = realSchur.matrixT() / unit;
+    VERIFY_IS_EQUAL(t(2, 0), 0.0);
+    VERIFY((u * t * u.transpose() - real).cwiseAbs().maxCoeff() <= bound);
+
+    VERIFY_IS_EQUAL(complexSchur.info(), Success);
+    const ComplexMatrix& complexU = complexSchur.matrixU();
+    // 1 / unit overflows.
+    const ComplexMatrix complexT = complexSchur.matrixT().unaryExpr(
+        [unit](const std::complex<double>& z) { return std::complex<double>(z.real() / unit, z.imag() / unit); });
+    VERIFY(complexT.isUpperTriangular(0.0));
+    VERIFY((complexU * complexT * complexU.adjoint() - complex).cwiseAbs().maxCoeff() <= bound);
+  });
+
+  // At min / eps, LAPACK's own scaling is enough.
+  const double threshold = (std::numeric_limits<double>::min)() / NumTraits<double>::epsilon();
+  const int realBefore = real_schur_calls, complexBefore = complex_schur_calls;
+  const RealSchur<RealMatrix> realSchur(RealMatrix::Constant(3, 3, threshold));
+  const ComplexSchur<ComplexMatrix> complexSchur(ComplexMatrix::Constant(3, 3, threshold));
+  VERIFY_IS_EQUAL(real_schur_calls, realBefore + 1);
+  VERIFY_IS_EQUAL(complex_schur_calls, complexBefore + 1);
+}
+
 // LAPACK rejects the zero leading dimension of an empty input, and given a valid one it returns success with no pivot
 // written. The QR bindings must not call it, and must return the native path's rank-0 decomposition.
 template <typename MatrixType>
 void check_qr_lapacke_empty(Index rows, Index cols) {
+  STATIC_CHECK((internal::use_colpiv_qr_lapacke<MatrixType, lapack_int>::value));
+  STATIC_CHECK((internal::use_colpiv_qr_lapacke<Ref<MatrixType>, lapack_int>::value));
   using VectorType = Matrix<typename MatrixType::Scalar, Dynamic, 1>;
   const MatrixType m(rows, cols);
   const int callsBefore = qr_calls, geqp3Before = geqp3_calls;
@@ -321,11 +382,13 @@ EIGEN_DECLARE_TEST(inplace_decomposition_lapacke) {
   CALL_SUBTEST_1(selfadjoint_lapacke_overflow<0>());
   CALL_SUBTEST_2(inplace_plain_lapacke_dispatch<ColMajor>());
   CALL_SUBTEST_3(inplace_plain_lapacke_dispatch<RowMajor>());
-  CALL_SUBTEST_4(empty_lapacke_input<ColMajor>());
-  CALL_SUBTEST_12(empty_lapacke_input<RowMajor>());
+  CALL_SUBTEST_2(empty_lapacke_input<ColMajor>());
+  CALL_SUBTEST_3(empty_lapacke_input<RowMajor>());
   CALL_SUBTEST_1(colpiv_qr_lapacke_rejected_input<0>());
-  CALL_SUBTEST_5(schur_lapacke_rejected_input<ColMajor>());
-  CALL_SUBTEST_11(schur_lapacke_rejected_input<RowMajor>());
+  CALL_SUBTEST_2(schur_lapacke_rejected_input<ColMajor>());
+  CALL_SUBTEST_2(schur_lapacke_tiny_input<ColMajor>());
+  CALL_SUBTEST_3(schur_lapacke_rejected_input<RowMajor>());
+  CALL_SUBTEST_3(schur_lapacke_tiny_input<RowMajor>());
   CALL_SUBTEST_6(qr_lapacke_empty<float>());
   CALL_SUBTEST_8(qr_lapacke_empty<double>());
   CALL_SUBTEST_9(qr_lapacke_empty<std::complex<float>>());
