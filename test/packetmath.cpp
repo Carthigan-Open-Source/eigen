@@ -962,6 +962,39 @@ void packetmath_madd_variants_zero_sign() {
   }
 }
 
+// The multiply-add variants of complex scalars use the plain product, like pmul: small integers are exact, and a
+// product of an infinity with NaN parts stays NaN, where C99 Annex G recovers an infinity.
+template <typename Scalar, std::enable_if_t<!NumTraits<Scalar>::IsComplex, int> = 0>
+void packetmath_madd_complex_scalar() {}
+
+template <typename Scalar, std::enable_if_t<NumTraits<Scalar>::IsComplex, int> = 0>
+void packetmath_madd_complex_scalar() {
+  using RealScalar = typename NumTraits<Scalar>::Real;
+  auto draw = [] { return Scalar(RealScalar(internal::random<int>(-9, 9)), RealScalar(internal::random<int>(-9, 9))); };
+  for (int i = 0; i < 100; ++i) {
+    Scalar a = draw(), b = draw(), c = draw();
+    Scalar ab(numext::real(a) * numext::real(b) - numext::imag(a) * numext::imag(b),
+              numext::real(a) * numext::imag(b) + numext::imag(a) * numext::real(b));
+    VERIFY_IS_EQUAL(internal::pmul(a, b), ab);
+    VERIFY_IS_EQUAL(internal::pmadd(a, b, c), Scalar(ab + c));
+    VERIFY_IS_EQUAL(internal::pmsub(a, b, c), Scalar(ab - c));
+    VERIFY_IS_EQUAL(internal::pnmadd(a, b, c), Scalar(c - ab));
+    VERIFY_IS_EQUAL(internal::pnmsub(a, b, c), Scalar(-ab - c));
+  }
+#if !(defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) && !defined(_M_FP_FAST)
+  Scalar a(NumTraits<RealScalar>::infinity(), NumTraits<RealScalar>::quiet_NaN());
+  Scalar b(RealScalar(1), RealScalar(1));
+  auto parts_are_nan = [](const Scalar& x) {
+    return (numext::isnan)(numext::real(x)) && (numext::isnan)(numext::imag(x));
+  };
+  VERIFY(parts_are_nan(internal::pmul(a, b)));
+  VERIFY(parts_are_nan(internal::pmadd(a, b, b)));
+  VERIFY(parts_are_nan(internal::pmsub(a, b, b)));
+  VERIFY(parts_are_nan(internal::pnmadd(a, b, b)));
+  VERIFY(parts_are_nan(internal::pnmsub(a, b, b)));
+#endif
+}
+
 template <typename Scalar, typename Packet,
           std::enable_if_t<!NumTraits<Scalar>::IsInteger && !NumTraits<Scalar>::IsComplex, int> = 0>
 void packetmath_madd_variants_zero_sign() {
@@ -1260,6 +1293,7 @@ void packetmath() {
   packetmath_madd_variants_fusion<Scalar, Packet>();
 #if !defined(__FAST_MATH__)  // -fno-signed-zeros leaves the sign of a zero unspecified
   packetmath_madd_variants_zero_sign<Scalar, Packet>();
+  packetmath_madd_complex_scalar<Scalar>();
 #endif
   CHECK_MADD_IF(PacketTraits::HasMul && PacketTraits::HasAdd, REF_MADD, internal::pmadd);
   EIGEN_IF_CONSTEXPR (!std::is_same<Scalar, bool>::value && NumTraits<Scalar>::IsSigned) {
@@ -3047,6 +3081,48 @@ void packetmath_rvv_mask_pandnot() {
     }
   }
 }
+
+template <typename Scalar, typename Packet>
+void packetmath_rvv_round_no_invalid() {
+  constexpr int PacketSize = internal::unpacket_traits<Packet>::size;
+  const Scalar nan = NumTraits<Scalar>::quiet_NaN();
+  const Scalar inf = NumTraits<Scalar>::infinity();
+  const Scalar highest = NumTraits<Scalar>::highest();
+  const Scalar samples[] = {
+      Scalar(-2.5f), nan, Scalar(1.5f), inf, Scalar(-1.25f), -inf, Scalar(0.5f), highest, Scalar(-0.5f), -highest,
+  };
+  constexpr int NumSamples = static_cast<int>(sizeof(samples) / sizeof(samples[0]));
+
+  Scalar in[PacketSize], out[PacketSize];
+  for (int offset = 0; offset < NumSamples; offset += PacketSize) {
+    for (int i = 0; i < PacketSize; ++i) in[i] = samples[(offset + i) % NumSamples];
+
+    const int rint_flags = fp_exceptions_raised_by_staged<PacketSize, PacketSize>(
+        FE_INVALID, in, out,
+        [](const Scalar* src, Scalar* dst) { internal::pstoreu(dst, internal::print(internal::ploadu<Packet>(src))); });
+    if (rint_flags >= 0) VERIFY_IS_EQUAL(rint_flags, 0);
+    for (int i = 0; i < PacketSize; ++i) {
+      if ((numext::isnan)(in[i])) {
+        VERIFY((numext::isnan)(out[i]));
+      } else {
+        VERIFY_IS_EQUAL(out[i], numext::rint(in[i]));
+      }
+    }
+
+    const int floor_flags =
+        fp_exceptions_raised_by_staged<PacketSize, PacketSize>(FE_INVALID, in, out, [](const Scalar* src, Scalar* dst) {
+          internal::pstoreu(dst, internal::pfloor(internal::ploadu<Packet>(src)));
+        });
+    if (floor_flags >= 0) VERIFY_IS_EQUAL(floor_flags, 0);
+    for (int i = 0; i < PacketSize; ++i) {
+      if ((numext::isnan)(in[i])) {
+        VERIFY((numext::isnan)(out[i]));
+      } else {
+        VERIFY_IS_EQUAL(out[i], numext::floor(in[i]));
+      }
+    }
+  }
+}
 #endif
 
 #if defined(EIGEN_VECTORIZE_SSE2)
@@ -3794,6 +3870,33 @@ EIGEN_DONT_INLINE void broadcast_product(const Scalar* factors, Scalar* result) 
   internal::pstore(result, internal::pset1_computed<Packet>(internal::pmul(factors[0], factors[1])));
 }
 
+// pdupreal and pdupimag copy bits, also those of signed zeros and infinities.
+template <typename Scalar, typename Packet>
+void packetmath_dup_components() {
+  using RealScalar = typename Scalar::value_type;
+  constexpr int PacketSize = internal::unpacket_traits<Packet>::size;
+  const RealScalar special[] = {RealScalar(0), -RealScalar(0), NumTraits<RealScalar>::infinity(),
+                                -NumTraits<RealScalar>::infinity()};
+  EIGEN_ALIGN_TO_BOUNDARY(unpacket_traits<Packet>::alignment) Scalar data[static_cast<std::size_t>(PacketSize)];
+  EIGEN_ALIGN_TO_BOUNDARY(unpacket_traits<Packet>::alignment) Scalar real[static_cast<std::size_t>(PacketSize)];
+  EIGEN_ALIGN_TO_BOUNDARY(unpacket_traits<Packet>::alignment) Scalar imag[static_cast<std::size_t>(PacketSize)];
+  EIGEN_ALIGN_TO_BOUNDARY(unpacket_traits<Packet>::alignment) Scalar pval[static_cast<std::size_t>(PacketSize)];
+  for (int shift = 0; shift < 8; ++shift) {
+    for (int i = 0; i < PacketSize; ++i) {
+      // Random coefficients for shift < 4, then every special value next to a random one.
+      RealScalar re = internal::random<RealScalar>(), im = internal::random<RealScalar>();
+      if (shift >= 4) ((i + shift) % 2 ? re : im) = special[(i / 2 + shift) % 4];
+      data[i] = Scalar(re, im);
+      real[i] = Scalar(re, re);
+      imag[i] = Scalar(im, im);
+    }
+    internal::pstore(pval, internal::pdupreal(internal::pload<Packet>(data)));
+    VERIFY(test::areEqualBits(real, pval, PacketSize) && "pdupreal");
+    internal::pstore(pval, internal::pdupimag(internal::pload<Packet>(data)));
+    VERIFY(test::areEqualBits(imag, pval, PacketSize) && "pdupimag");
+  }
+}
+
 template <typename Scalar, typename Packet>
 void packetmath_complex() {
   using PacketTraits = internal::packet_traits<Scalar>;
@@ -3827,6 +3930,8 @@ void packetmath_complex() {
     internal::pstore(pval, internal::pcplxflip(internal::pload<Packet>(data1)));
     VERIFY(test::areApprox(ref, pval, PacketSize) && "pcplxflip");
   }
+
+  packetmath_dup_components<Scalar, Packet>();
 
   // pcmp_eq is true for a complex element only where both components are equal: data2[i] - data1[i] is (0, 0), (1, 0)
   // or (0, 1) as (i + shift) % 3 is 0, 1 or 2.
@@ -4850,6 +4955,7 @@ EIGEN_DECLARE_TEST(packetmath) {
   CALL_SUBTEST_14(simd_instruction_sets_in_use());
   g_first_pass = true;
   for (int i = 0; i < g_repeat; i++) {
+    CALL_SUBTEST_12(packetmath_madd_complex_scalar<std::complex<long double>>());
     CALL_SUBTEST_1(test::runner<float>::run());
     CALL_SUBTEST_2(test::runner<double>::run());
     CALL_SUBTEST_3(test::runner<int8_t>::run());
@@ -4974,6 +5080,11 @@ EIGEN_DECLARE_TEST(packetmath) {
 #endif
 
 #if defined(EIGEN_VECTORIZE_RVV10)
+  // Complex half packets stop at LMUL 1, so that the test runner does not reach the wider types.
+  CALL_SUBTEST_11((packetmath_dup_components<std::complex<float>, internal::Packet2Xcf>()));
+  CALL_SUBTEST_11((packetmath_dup_components<std::complex<float>, internal::Packet4Xcf>()));
+  CALL_SUBTEST_12((packetmath_dup_components<std::complex<double>, internal::Packet2Xcd>()));
+  CALL_SUBTEST_12((packetmath_dup_components<std::complex<double>, internal::Packet4Xcd>()));
   CALL_SUBTEST_11((packetmath_rvv_predux_half<std::complex<float>, internal::Packet2Xcf>()));
   CALL_SUBTEST_11((packetmath_rvv_predux_half<std::complex<float>, internal::Packet4Xcf>()));
   CALL_SUBTEST_12((packetmath_rvv_predux_half<std::complex<double>, internal::Packet2Xcd>()));
@@ -4984,6 +5095,12 @@ EIGEN_DECLARE_TEST(packetmath) {
   CALL_SUBTEST_2((packetmath_redux_infinities<double, internal::Packet1Xd>()));
   CALL_SUBTEST_2((packetmath_redux_infinities<double, internal::Packet2Xd>()));
   CALL_SUBTEST_2((packetmath_redux_infinities<double, internal::Packet4Xd>()));
+  CALL_SUBTEST_1((packetmath_rvv_round_no_invalid<float, internal::Packet1Xf>()));
+  CALL_SUBTEST_1((packetmath_rvv_round_no_invalid<float, internal::Packet2Xf>()));
+  CALL_SUBTEST_1((packetmath_rvv_round_no_invalid<float, internal::Packet4Xf>()));
+  CALL_SUBTEST_2((packetmath_rvv_round_no_invalid<double, internal::Packet1Xd>()));
+  CALL_SUBTEST_2((packetmath_rvv_round_no_invalid<double, internal::Packet2Xd>()));
+  CALL_SUBTEST_2((packetmath_rvv_round_no_invalid<double, internal::Packet4Xd>()));
   CALL_SUBTEST_1((packetmath_rvv_mask_pandnot<float, internal::Packet1Xf>()));
   CALL_SUBTEST_2((packetmath_rvv_mask_pandnot<double, internal::Packet1Xd>()));
 #endif
@@ -4991,5 +5108,7 @@ EIGEN_DECLARE_TEST(packetmath) {
 #if defined(EIGEN_VECTORIZE_RVV10FP16)
   CALL_SUBTEST_13((packetmath_redux_infinities<half, internal::Packet1Xh>()));
   CALL_SUBTEST_13((packetmath_redux_infinities<half, internal::Packet2Xh>()));
+  CALL_SUBTEST_13((packetmath_rvv_round_no_invalid<half, internal::Packet1Xh>()));
+  CALL_SUBTEST_13((packetmath_rvv_round_no_invalid<half, internal::Packet2Xh>()));
 #endif
 }

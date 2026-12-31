@@ -492,52 +492,64 @@ void lu_strided_pivots() {
   }
 }
 
+// Checks a partial pivoting LU of the N x N matrix a and returns the bound on |P A - L U|, Frobenius norm:
+//   |P A - L U| <= gamma_N |L| |U|, gamma_N ~ N eps / 2,   |l_ij| <= 1 up to rounding (complex: sqrt(2)),
+//   det(A) = sign(P) prod(u_ii).
+// The factor 4 N eps also covers the rounding of the residual, and of solve() in the caller. The determinant and the
+// product of the pivots each take N rounded multiplications, whatever the condition number of a.
+template <typename Lu, typename MatrixType>
+typename MatrixType::RealScalar check_partial_piv_factors(const Lu& lu, const MatrixType& a) {
+  using Scalar = typename MatrixType::Scalar;
+  using RealScalar = typename MatrixType::RealScalar;
+  const RealScalar eps = NumTraits<RealScalar>::epsilon();
+  const RealScalar tolerance = RealScalar(4 * a.rows()) * eps;
+  const MatrixType lower = lu.matrixLU().template triangularView<UnitLower>();
+  const MatrixType upper = lu.matrixLU().template triangularView<Upper>();
+  const RealScalar bound = tolerance * (lower.cwiseAbs() * upper.cwiseAbs()).norm();
+  VERIFY((numext::isfinite)(bound));
+  // Complex pivots maximize |Re x| + |Im x| <= sqrt(2) |x|, so |l_ij| <= sqrt(2).
+  const RealScalar largest = NumTraits<Scalar>::IsComplex ? numext::sqrt(RealScalar(2)) : RealScalar(1);
+  VERIFY(lower.cwiseAbs().maxCoeff() <= largest + RealScalar(4) * eps);
+  VERIFY((lu.permutationP() * a - lower * upper).norm() <= bound);
+  const Scalar det = Scalar(RealScalar(lu.permutationP().determinant())) * upper.diagonal().prod();
+  VERIFY(numext::abs(lu.determinant() - det) <= tolerance * numext::abs(det));
+  return bound;
+}
+
 // Fixed sizes up to 12 take the compile-time unrolled elimination; 13-16 take the runtime loop at a fixed size, and a
-// dynamic matrix of the same size takes the runtime loop at a runtime size. Both must choose the same pivots and report
-// the same first exactly-zero pivot.
+// dynamic matrix of the same size takes the runtime loop at a runtime size. Both must report the same first
+// exactly-zero pivot. Their factors, determinants and pivots are not compared: the kernels round differently, which can
+// reorder nearly tied pivot candidates, and the differences grow with the condition number.
 template <typename Scalar, int N, int Options>
 void lu_partial_piv_fixed() {
   using Fixed = Matrix<Scalar, N, N, Options>;
   using Dyn = Matrix<Scalar, Dynamic, Dynamic, Options>;
   using Vector = Matrix<Scalar, N, 1>;
   using RealScalar = typename NumTraits<Scalar>::Real;
-  using Pivots = Matrix<int, Dynamic, 1>;
   // Aliases rather than a constexpr local for the storage order: MSVC rejects a local constant used as a template
   // argument inside a capture-less lambda (C3493).
   using FixedImpl = internal::partial_lu_impl<Scalar, (Options & RowMajor) ? RowMajor : ColMajor, int, N>;
   using DynImpl = internal::partial_lu_impl<Scalar, (Options & RowMajor) ? RowMajor : ColMajor, int, Dynamic>;
-  const RealScalar eps = NumTraits<RealScalar>::epsilon();
 
   // Returns the index of the first exactly-zero pivot, which PartialPivLU discards, after checking that the fixed and
-  // the dynamic kernel agree on it, on the pivots, and on the parity of the transpositions.
+  // the dynamic kernel agree on it.
   auto first_zero_pivot = [](const Fixed& a) {
     Fixed fixed_lu = a;
     Dyn dyn_lu = a;
     Matrix<int, N, 1> fixed_tr;
-    Pivots dyn_tr(N);
+    Matrix<int, Dynamic, 1> dyn_tr(N);
     int fixed_nb = -1, dyn_nb = -1;
     const Index fixed_zero =
         FixedImpl::blocked_lu(N, N, fixed_lu.data(), fixed_lu.outerStride(), fixed_tr.data(), fixed_nb);
     const Index dyn_zero = DynImpl::blocked_lu(N, N, dyn_lu.data(), dyn_lu.outerStride(), dyn_tr.data(), dyn_nb);
     VERIFY_IS_EQUAL(fixed_zero, dyn_zero);
-    VERIFY_IS_EQUAL(Pivots(fixed_tr), dyn_tr);
-    VERIFY_IS_EQUAL(fixed_nb, dyn_nb);
     return fixed_zero;
   };
 
-  // P A = L U holds to the backward error bound |P A - L U| <= gamma_n |L| |U|, gamma_n ~ n u = n eps / 2; the factor
-  // 4 n eps leaves headroom for the Frobenius norm. The same bound holds for the residual of solve() relative to |x|.
-  auto check = [&](const Fixed& a) {
-    PartialPivLU<Fixed> lu(a);
-    PartialPivLU<Dyn> dyn(a);
-    VERIFY_IS_EQUAL(Pivots(lu.permutationP().indices()), Pivots(dyn.permutationP().indices()));
-    const Fixed lower = lu.matrixLU().template triangularView<UnitLower>();
-    const Fixed upper = lu.matrixLU().template triangularView<Upper>();
-    const RealScalar bound = RealScalar(4 * N) * eps * (lower.cwiseAbs() * upper.cwiseAbs()).norm();
-    VERIFY((numext::isfinite)(bound));
-    VERIFY((lu.permutationP() * a - lower * upper).norm() <= bound);
-    VERIFY((lu.matrixLU() - dyn.matrixLU()).norm() <= bound);
-    return bound;
+  // Checks both kernels and returns the bound of the fixed one.
+  auto check = [](const Fixed& a) {
+    check_partial_piv_factors(PartialPivLU<Dyn>(a), a);
+    return check_partial_piv_factors(PartialPivLU<Fixed>(a), a);
   };
 
   // Nonsingular random matrices: most steps swap rows, and every step runs a full rank-1 update.
@@ -546,7 +558,6 @@ void lu_partial_piv_fixed() {
     const RealScalar bound = check(a);
     VERIFY_IS_EQUAL(first_zero_pivot(a), Index(-1));
     const PartialPivLU<Fixed> lu(a);
-    VERIFY_IS_APPROX(lu.determinant(), PartialPivLU<Dyn>(a).determinant());
     const Vector b = Vector::Random();
     const Vector x = lu.solve(b);
     VERIFY((a * x - b).norm() <= bound * x.norm());
@@ -625,6 +636,13 @@ void lu_subspace_expressions() {
   FullPivLU<Ref<Mat>, long> inplace(factorStorage);
   factorStorage.template middleCols<2>(1) = inplace.image(original);
   VERIFY_IS_APPROX(factorStorage.template middleCols<2>(1), range);
+  // kernel() must also read the factorization before it writes a destination in the same storage.
+  for (Index first_col : {0, 2}) {
+    factorStorage = original;
+    FullPivLU<Ref<Mat>, long> inplace_kernel(factorStorage);
+    factorStorage.middleCols(first_col, 2) = inplace_kernel.kernel();
+    VERIFY_IS_APPROX(factorStorage.middleCols(first_col, 2), nullspace);
+  }
 
   original.setZero();
   lu.compute(original);
@@ -646,6 +664,14 @@ void lu_subspace_expressions() {
   const ImageMatrix thresholded = lu.image(original);
   VERIFY_IS_APPROX(thresholded.col(0), original.col(0));
   VERIFY_IS_APPROX(thresholded.col(1), original.col(2));
+  // U's counted rows (8 0 0 0) and (0 0 -2 0) have the kernel span(e_1, e_3), in the column order of Q. L's multiplier
+  // l_21 = 1, stored where row 2 of U is zero, must not enter it.
+  using RealVector = Matrix<typename Mat::RealScalar, 4, 1>;
+  const auto& q = lu.permutationQ().indices();
+  const KernelMatrix thresholded_kernel = lu.kernel();
+  VERIFY_IS_EQUAL(thresholded_kernel.cols(), 2);
+  VERIFY(thresholded_kernel.col(0).cwiseAbs() == RealVector::Unit(q(1)));
+  VERIFY(thresholded_kernel.col(1).cwiseAbs() == RealVector::Unit(q(3)));
 }
 
 // kernel() and image() must select the pivots that rank() counts. For A = diag(big, small, 0), maxpivot * threshold
@@ -698,7 +724,103 @@ void lu_rank_pivots_at_subnormal_scale() {
   }
 }
 
+// a = X Y + E, rank(X Y) = r, |E| ~ c cut with c in [0.1, 1], so negligible and counted pivots interleave. With
+// w = Q^-1 k, U_r w = 0 and U w is nonzero only at negligible rows, where |u_ij| <= cut; as |l_ij| <= 1,
+// ||a k|| <= n^2 cut ||k||. That bound also admits the wrong rows of U near the cut, so also check per entry that
+// |U_r w| <= gamma_n |U_r| |w|, the backward error of back substitution (Higham, Thm. 8.5).
+template <typename MatrixType>
+void lu_kernel_low_rank_plus_noise() {
+  using Scalar = typename MatrixType::Scalar;
+  using RealScalar = typename NumTraits<Scalar>::Real;
+  int rejected_before_counted = 0;
+  for (int attempt = 0; attempt < 5000 && rejected_before_counted < 8; ++attempt) {
+    const Index n = internal::random<Index>(4, 12), r = internal::random<Index>(1, n - 2);
+    MatrixType a = MatrixType::Random(n, r) * MatrixType::Random(r, n);
+    const RealScalar noise = RealScalar(4 * n) * NumTraits<RealScalar>::epsilon() * a.cwiseAbs().maxCoeff() *
+                             numext::pow(RealScalar(10), -internal::random<RealScalar>(0, 1));
+    a += Scalar(noise) * MatrixType::Random(n, n);
+
+    const FullPivLU<MatrixType> lu(a);
+    const RealScalar cut = lu.threshold() * lu.maxPivot();
+    Index end = 0;
+    for (Index i = 0; i < n; ++i)
+      if (numext::abs(lu.matrixLU()(i, i)) > cut) end = i + 1;
+    if (end > lu.rank()) ++rejected_before_counted;
+    if (lu.rank() == n) continue;
+
+    MatrixType kernel = lu.kernel();
+    VERIFY_IS_EQUAL(kernel.cols(), n - lu.rank());
+    for (Index j = 0; j < kernel.cols(); ++j)
+      VERIFY((a * kernel.col(j)).norm() <= RealScalar(2 * n * n) * cut * kernel.col(j).norm());
+    const MatrixType w = lu.permutationQ().inverse() * kernel;
+    const MatrixType u = lu.matrixLU().template triangularView<Upper>();
+    MatrixType u_r(lu.rank(), n);
+    for (Index i = 0, row = 0; i < n; ++i)
+      if (numext::abs(lu.matrixLU()(i, i)) > cut) u_r.row(row++) = u.row(i);
+    const RealScalar gamma = RealScalar(4 * n) * NumTraits<RealScalar>::epsilon();
+    VERIFY(((u_r * w).cwiseAbs().array() <= gamma * (u_r.cwiseAbs() * w.cwiseAbs()).array()).all());
+    kernel.colwise().normalize();
+    ColPivHouseholderQR<MatrixType> qr(kernel);
+    qr.setThreshold(RealScalar(1e-3));
+    VERIFY_IS_EQUAL(qr.rank(), kernel.cols());
+  }
+  VERIFY(rejected_before_counted >= 8);
+}
+
+// A user-defined score of a complex type also applies to PartialPivLU.
+struct CustomScoreReal {};
+namespace Eigen {
+namespace internal {
+template <>
+struct scalar_score_coeff_op<std::complex<CustomScoreReal>> {
+  using result_type = int;
+};
+}  // namespace internal
+}  // namespace Eigen
+
+template <typename Scalar>
+using partial_pivot_score_is_inherited =
+    std::is_base_of<internal::scalar_score_coeff_op<Scalar>, internal::scalar_partial_pivot_score_op<Scalar>>;
+
+// PartialPivLU scores a complex x by |Re x| + |Im x|, which ranks 0.8 + 0.8i above 1.2.
+template <typename Scalar>
+void lu_partial_piv_complex_score() {
+  Matrix<Scalar, 3, 3> a;
+  a << Scalar(1.2f), Scalar(0), Scalar(0), Scalar(0), Scalar(0.1f), Scalar(0), Scalar(0.8f, 0.8f), Scalar(0),
+      Scalar(0.1f);
+  Matrix<Scalar, Dynamic, Dynamic> col_major = a;
+  Matrix<Scalar, Dynamic, Dynamic, RowMajor> row_major = a;
+  VERIFY_IS_EQUAL(a.partialPivLu().permutationP().indices()[2], 0);
+  VERIFY_IS_EQUAL(col_major.partialPivLu().permutationP().indices()[2], 0);
+  VERIFY_IS_EQUAL(row_major.partialPivLu().permutationP().indices()[2], 0);
+
+  STATIC_CHECK((!partial_pivot_score_is_inherited<Scalar>::value));
+  STATIC_CHECK((partial_pivot_score_is_inherited<typename Scalar::value_type>::value));
+  STATIC_CHECK((partial_pivot_score_is_inherited<std::complex<CustomScoreReal>>::value));
+}
+
+// The pivot search and rank() of FullPivLU both compare |x|, which ranks 1.2 above 0.8 + 0.8i. solve() relies on that
+// order: it uses the first rank() pivots.
+template <typename Scalar>
+void lu_full_piv_complex_pivot_order() {
+  using RealScalar = typename NumTraits<Scalar>::Real;
+  Matrix<Scalar, 3, 1> diagonal(Scalar(10), Scalar(0.8f, 0.8f), Scalar(1.2f));
+  Matrix<Scalar, 3, 3> a = diagonal.asDiagonal();
+  Matrix<Scalar, 3, 1> b(Scalar(0), Scalar(0), Scalar(1.2f));
+  FullPivLU<Matrix<Scalar, 3, 3>> lu(a);
+  VERIFY_IS_EQUAL(lu.permutationQ().indices()[1], 2);
+  lu.setThreshold(RealScalar(0.115f));
+  VERIFY_IS_EQUAL(lu.rank(), 2);
+  VERIFY_IS_APPROX(a * lu.solve(b), b);
+  VERIFY_IS_APPROX(a.transpose() * lu.transpose().solve(b), b);
+}
+
 EIGEN_DECLARE_TEST(lu) {
+  CALL_SUBTEST_5(lu_full_piv_complex_pivot_order<std::complex<float>>());
+  CALL_SUBTEST_6(lu_full_piv_complex_pivot_order<std::complex<double>>());
+  CALL_SUBTEST_5(lu_partial_piv_complex_score<std::complex<float>>());
+  CALL_SUBTEST_6(lu_partial_piv_complex_score<std::complex<double>>());
+
   CALL_SUBTEST_16((lu_subspace_expressions<float, ColMajor>()));
   CALL_SUBTEST_16((lu_subspace_expressions<double, RowMajor>()));
   CALL_SUBTEST_16((lu_subspace_expressions<std::complex<float>, RowMajor>()));
@@ -752,6 +874,11 @@ EIGEN_DECLARE_TEST(lu) {
     CALL_SUBTEST_8(FullPivLU<MatrixXf>(10, 20););
 
     CALL_SUBTEST_9(test_2889());
+
+    CALL_SUBTEST_3(lu_kernel_low_rank_plus_noise<MatrixXf>());
+    CALL_SUBTEST_4(lu_kernel_low_rank_plus_noise<MatrixXd>());
+    CALL_SUBTEST_5(lu_kernel_low_rank_plus_noise<MatrixXcf>());
+    CALL_SUBTEST_6(lu_kernel_low_rank_plus_noise<MatrixXcd>());
   }
 
   CALL_SUBTEST_10((lu_strided_pivots<float, ColMajor>()));
