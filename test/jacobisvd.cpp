@@ -24,6 +24,13 @@
 #define SVD_STATIC_OPTIONS(M, O) JacobiSVD<M, O>
 #include "svd_common.h"
 
+// svd_min_norm takes much memory to compile and depends only on the scalar type and the number of columns. Part 19 runs
+// it for double and 7 columns, so part 33 leaves it out.
+template <int Options>
+struct svd_min_norm_if<Matrix<double, 5, 7, RowMajor>, Options, true> {
+  static void run(const Matrix<double, 5, 7, RowMajor>&) {}
+};
+
 template <typename MatrixType>
 void jacobisvd_method() {
   enum { Size = MatrixType::RowsAtCompileTime };
